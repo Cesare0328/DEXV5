@@ -100,29 +100,13 @@ dragger.new(editor)
 
 local newline, tab = "\n", "\t"
 local TabText = rep(" ", 4)
-local SplitCacheResult, SplitCacheStr, SplitCacheDel
 local function Split(str, del)
-	if SplitCacheStr == str and SplitCacheDel == del then
-		return SplitCacheResult
-	end
-	local res = {}
-	if #del == 0 then
-		for i in gmatch(str, ".") do
-			table_insert(res, i)
-		end
-	else
-		local i, Si, si = 0, 1, nil
-		str ..= del
-		while i do
-			si, Si, i = i, find(str, del, i + 1, true)
-			if i == nil then
-				return res
-			end
-			table_insert(res, sub(str, si + 1, Si - 1))
-		end
-	end
-	SplitCacheResult, SplitCacheStr, SplitCacheDel = res, str, del
-	return res
+    if del == "" then
+        local result = table.create(#str)
+        for i = 1, #str do result[i] = sub(str, i, i) end
+        return result
+    end
+    return string.split(str, del)
 end
 
 local Place = {
@@ -132,19 +116,29 @@ local Place = {
 }
 
 local Lexer do
-	local lua_builtin = {}
-	for Key, T in next, getrenv() do
-		if typeof(Key) == "string" then
-			table_insert(lua_builtin, Key)
-			if typeof(T) == "table" then
-				for T_Key, _ in next, T do
-					if typeof(T_Key) == "string" then
-						table_insert(lua_builtin, Key.."."..T_Key)
-					end
-				end
-			end
-		end
-	end
+local builtinBuckets = {}
+local function addBuiltin(name)
+    local first = sub(name, 1, 1)
+    local bucket = builtinBuckets[first]
+    if not bucket then
+        bucket = {}
+        builtinBuckets[first] = bucket
+    end
+    bucket[#bucket + 1] = name
+end
+for key, value in next, getrenv() do
+    if typeof(key) == "string" and #key > 0 then
+        addBuiltin(key)
+        if typeof(value) == "table" then
+            for member in next, value do
+                if typeof(member) == "string" then addBuiltin(key .. "." .. member) end
+            end
+        end
+    end
+end
+for _, bucket in pairs(builtinBuckets) do
+    table.sort(bucket, function(a, b) return #a > #b end)
+end
 	local Keywords = {
 		["and"] = true,
 		["break"] = true,
@@ -180,7 +174,8 @@ local Lexer do
 		Builtin = 7,
 		Symbol = 19400
 	}
-	local Stream 
+for name, id in pairs(table.clone(Tokens)) do Tokens[id] = name end
+local Stream
 	do
 		function Stream(Input, FileName)
 			local Index, Line, Column = 1,1,0
@@ -232,21 +227,8 @@ local Lexer do
 	function Lexer(Code)
 		local Input = Stream(Code)
 		local Current, LastToken, self
-		local Clone = function(Table)
-			local R = {}
-			local Table_mt = getrawmetatable(Table)
-			for K, V in next, Table do
-				R[K] = V
-			end
-			if Table_mt then
-				setrawmetatable(R, Table_mt)
-			end
-			return R
-		end
-		for Key, Value in next, Clone(Tokens) do
-			Tokens[Value] = Key
-		end
-		local function Check(Value, Type, Start)
+local function Check(Value, Type, Start)
+    if Value == "" then return false end
 			if Type == Tokens.Identifier then
 				return find(idenCheck, lower(Value), 1, true) ~= nil or not Start and find(numCheck, Value, 1, true) ~= nil
 			elseif Type == Tokens.Keyword then
@@ -274,13 +256,10 @@ local Lexer do
 				Type = Tokens.Symbol
 			}
 			local sValue = Char
-			for i = 0, 256 do
-				local open = openbrak .. rep(equal, i) .. openbrak
-				if Char .. Input.Peek(#open - 1) == open then
-					self.StringDepth = i + 1
-					break
-				end
-			end
+if Char == openbrak and self.StringDepth == 0 and self.CommentDepth == 0 then
+    local equals = match(Char .. Input.Peek(257), "^%[(=*)%[")
+    if equals then self.StringDepth = #equals + 1 end
+end
 			local resulting = false
 			if 0 < self.StringDepth then
 				local closer = closebrak .. rep(equal, self.StringDepth - 1) .. closebrak
@@ -317,19 +296,23 @@ local Lexer do
 				Result.Type = Tokens.Comment
 				resulting = true
 			end
-			local skip = 1
-			for i = 1, #lua_builtin do
-				local k = lua_builtin[i]
-				if Input.Peek(#k - 1) == sub(k, 2) and Char == sub(k, 1, 1) and skip < #k then
-					Result.Type = Tokens.Builtin
-					Result.Value = k
-					skip = #k
-					resulting = true
-				end
-			end
-			for i = 1, skip - 1 do
-				Char, DebugInfo = Input.Next()
-			end
+if not resulting then
+    local bucket = builtinBuckets[Char]
+    if bucket then
+        for _, k in ipairs(bucket) do
+            local rest = Input.Peek(#k)
+            local following = sub(rest, #k, #k)
+            if sub(rest, 1, #k - 1) == sub(k, 2)
+                and not match(following, "[%w_]") then
+                Result.Type = Tokens.Builtin
+                Result.Value = k
+                for _ = 1, #k - 1 do Input.Next() end
+                resulting = true
+                break
+            end
+        end
+    end
+end
 			if resulting then
 			elseif Check(Char, Tokens.Identifier, true) then
 				local Value = Char
@@ -340,13 +323,8 @@ local Lexer do
 				Result.Value = Value
 			elseif Char == dash and Input.Peek() == dash then
 				local Value = Char .. Input.Next()
-				for i = 0, 256 do
-					local open = openbrak .. rep(equal, i) .. openbrak
-					if Input.Peek(#open) == open then
-						self.CommentDepth = i + 1
-						break
-					end
-				end
+local equals = match(Input.Peek(258), "^%[(=*)%[")
+if equals then self.CommentDepth = #equals + 1 end
 				if 0 < self.CommentDepth then
 					local closer = closebrak .. rep(equal, self.CommentDepth - 1) .. closebrak
 					while not Input.EOF() and Input.Peek(#closer) ~= closer do
@@ -476,67 +454,47 @@ function PerformResize(MousePos)
     editor.Editor.Position = StartFramePos
     editor.Size = NewEditorSize
 end
-function Place.fromIndex(CodeEditor, Index)
-	local cache = CodeEditor.PlaceCache
-	local fromCache = {}
-	if cache.fromIndex then
-		fromCache = cache.fromIndex
-	else
-		cache.fromIndex = fromCache
-	end
-	if fromCache[Index] then
-	end
-	local Content = CodeEditor.Content
-	local ContentUpto = sub(Content, 1, Index)
-	if Index == 0 then
-		return Place.new(0, 0)
-	end
-	local Lines = Split(ContentUpto, newline)
-	local res = Place.new(#gsub(Lines[#Lines], tab, TabText), #Lines - 1)
-	fromCache[Index] = res
-	return res
+local function getLineStarts(codeEditor)
+    local cache = codeEditor.PlaceCache
+    if cache.lineStarts then return cache.lineStarts end
+    local starts = table.create(#codeEditor.Lines)
+    local offset = 0
+    for i, line in ipairs(codeEditor.Lines) do
+        starts[i] = offset
+        offset += #line + 1
+    end
+    cache.lineStarts = starts
+    return starts
 end
-function Place.toIndex(CodeEditor, Place)
-	local cache = CodeEditor.PlaceCache
-	local toCache = {}
-	if cache.toIndex then
-		toCache = cache.toIndex
-	else
-		cache.toIndex = toCache
-	end
-	local Content = CodeEditor.Content
-	if Place.X == 0 and Place.Y == 0 then
-		return 0
-	end
-	local Lines = CodeEditor.Lines
-	local Index = 0
-	for I = 1, Place.Y do
-		Index += #Lines[I] + 1
-	end
-	local line = Lines[Place.Y + 1]
-	local roundedX = Place.X
-	local ix = 0
-	for i = 1, #line do
-		local c = sub(line, i, i)
-		local pix = ix
-		if c == tab then
-			ix += #TabText
-		else
-			ix += 1
-		end
-		if Place.X == ix then
-			roundedX = i
-		elseif pix < Place.X and ix > Place.X then
-			if Place.X - pix < ix - Place.X then
-				roundedX = i - 1
-			else
-				roundedX = i
-			end
-		end
-	end
-	local res = Index + min(#line, roundedX)
-	toCache[Place.X .. "-$-" .. Place.Y] = res
-	return res
+
+function Place.fromIndex(CodeEditor, Index)
+    Index = math.clamp(Index, 0, #CodeEditor.Content)
+    local starts = getLineStarts(CodeEditor)
+    local lo, hi = 1, #starts
+    while lo < hi do
+        local mid = floor((lo + hi + 1) / 2)
+        if starts[mid] <= Index then lo = mid else hi = mid - 1 end
+    end
+    local line = CodeEditor.Lines[lo] or ""
+    local prefix = sub(line, 1, Index - (starts[lo] or 0))
+    return Place.new(#gsub(prefix, tab, TabText), lo - 1)
+end
+
+function Place.toIndex(CodeEditor, position)
+    local lines = CodeEditor.Lines
+    local y = math.clamp(floor(position.Y), 0, #lines - 1)
+    local line = lines[y + 1]
+    local offset = getLineStarts(CodeEditor)[y + 1]
+    local x = max(0, position.X)
+    local column = 0
+    for i = 1, #line do
+        local width = sub(line, i, i) == tab and #TabText or 1
+        if x <= column + width then
+            return offset + ((x - column < column + width - x) and i - 1 or i)
+        end
+        column += width
+    end
+    return offset + #line
 end
 local Selection = {}
 local Side = {Left = 1, Right = 2}
@@ -815,13 +773,14 @@ function EditorLib.Initialize(Frame, Options)
 		Token.TextXAlignment = "Left"
 		Token.ZIndex = baseZIndex
 		Token.Parent = Parent
-		table_insert(tokens, Token)
+tokens[Token] = true
+return Token
 	end
 
 	local function updateselected()
-		for _, v in ipairs(tokens) do
-			v.BackgroundTransparency = (v.Text == selectedword) and 0 or 1
-		end
+for token in pairs(tokens) do
+    token.BackgroundTransparency = (token.Text == selectedword) and 0 or 1
+end
 		table_clear(markers)
 		if selectedword and selectedword ~= "" and selectedword ~= tab then
 			for LineNumber = 1, #Editor.Lines do
@@ -842,112 +801,124 @@ function EditorLib.Initialize(Frame, Options)
 		end
 		updateMarkers()
 	end
-	local DrawnLines = {}
-	local depth, sdepth = {}, {}
-	local function DrawTokens()
-		local LineBegin = floor(TextArea.CanvasPosition.Y / CharHeight)
-		local LineEnd = ceil((TextArea.CanvasPosition.Y + TextArea.AbsoluteWindowSize.Y) / CharHeight)
-		LineEnd = min(LineEnd, #Editor.Lines)
-		for LineNumber = 1, LineBegin - 1 do
-			if not depth[LineNumber] then
-				local line = Editor.Lines[LineNumber] or ""
-				if match(line, "%[%=+%[") or match(line, "%]%=+%]") then
-					local LexerStream = Lexer(line)
-					LexerStream.CommentDepth = depth[LineNumber - 1] or 0
-					LexerStream.StringDepth = sdepth[LineNumber - 1] or 0
-					while not LexerStream.EOF() do
-						LexerStream.Next()
-					end
-					sdepth[LineNumber] = LexerStream.StringDepth
-					depth[LineNumber] = LexerStream.CommentDepth
-				else
-					sdepth[LineNumber] = sdepth[LineNumber - 1] or 0
-					depth[LineNumber] = depth[LineNumber - 1] or 0
-				end
-			end
-		end
-		for LineNumber = LineBegin, LineEnd do
-			if not DrawnLines[LineNumber] then
-				DrawnLines[LineNumber] = true
-				local X, Y = 0, LineNumber - 1
-				local LineLabel = newInst("TextLabel")
-				LineLabel.BorderSizePixel = 0
-				LineLabel.TextColor3 = Color3_fromRGB(144, 145, 139)
-				LineLabel.BackgroundTransparency = 1
-				LineLabel.Size = udim2(1, 0, 0, CharHeight)
-				LineLabel.Position = udim2(0, 0, 0, Y * CharHeight)
-				LineLabel.Font = Options.Font
-				LineLabel.TextSize = Options.FontSize
-				LineLabel.TextXAlignment = Enum.TextXAlignment.Right
-				LineLabel.Text = LineNumber
-				LineLabel.ZIndex = baseZIndex
-				LineLabel.Parent = Gutter
-				if Editor.Lines[Y + 1] then
-					local LexerStream = Lexer(Editor.Lines[Y + 1])
-					LexerStream.CommentDepth = depth[LineNumber - 1] or 0
-					LexerStream.StringDepth = sdepth[LineNumber - 1] or 0
-					while not LexerStream.EOF() do
-						local Token = LexerStream.Next()
-						local Value = Token.Value
-						local TokenType = Token.TypeName
-						if find(" \t\r\n", Value, 1, true) == nil then
-							NewToken(gsub(Value, tab, TabText), (TokenType == "Identifier" or TokenType == "Symbol") and "Text" or TokenType, Place.new(X, Y), Tokens)
-						end
-						X += #gsub(Value, tab, TabText)
-					end
-					depth[LineNumber] = LexerStream.CommentDepth
-					sdepth[LineNumber] = LexerStream.StringDepth
-				end
-			end
-		end
-	end
-	Connect(TextArea.Changed, function(Property)
-		if Property == "CanvasPosition" or Property == "AbsoluteWindowSize" then
-			DrawTokens()
-		end
-	end)
-	local function ClearTokensAndSelection()
-		table_clear(depth)
-		ClearAllChildren(Tokens)
-		ClearAllChildren(Selection)
-		ClearAllChildren(Gutter)
-	end
-	local function Write(Content, Start, End)
-		local InBetween = sub(Editor.Content, Start + 1, End)
-		local NoLN = find(InBetween, newline, 1, true) == nil and find(Content, newline, 1, true) == nil
-		local StartPlace, EndPlace
-		if NoLN then
-			StartPlace, EndPlace = Place.fromIndex(Editor, Start), Place.fromIndex(Editor, End)
-		end
-		Editor.Content = sub(Editor.Content, 1, Start) .. Content .. sub(Editor.Content, End + 1)
-		ContentChangedEvent:Fire(Editor.Content)
-		table_clear(Editor.PlaceCache)
-		local CanvasWidth = TextArea.CanvasSize.X.Offset - 14
-		Editor.Lines = Split(Editor.Content, newline)
-		for _, Res in ipairs(Editor.Lines) do
-			local width = #gsub(Res, tab, TabText) * CharWidth
-			CanvasWidth = CanvasWidth < width and width or CanvasWidth
-		end
-		ClearTokensAndSelection()
-		TextArea.CanvasSize = udim2(0, 3000, 0, select(2, gsub(Editor.Content, newline, "")) * CharHeight + TextArea.AbsoluteWindowSize.Y)
-		table_clear(DrawnLines)
-		DrawTokens()
-	end
-	local function SetContent(Content)
-		Editor.Content = Content
-		ContentChangedEvent:Fire(Editor.Content)
-		table_clear(Editor.PlaceCache)
-		Editor.Lines = Split(Editor.Content, newline)
-		ClearTokensAndSelection()
-		local CanvasWidth = TextArea.CanvasSize.X.Offset - 14
-		for _, Res in ipairs(Editor.Lines) do
-			local A = #Res
-			CanvasWidth = CanvasWidth < A and A * CharWidth or CanvasWidth
-		end
-		TextArea.CanvasSize = udim2(0, 3000, 0, select(2, gsub(Editor.Content, newline, "")) * CharHeight + TextArea.AbsoluteWindowSize.Y)
-		table_clear(DrawnLines)
-		DrawTokens()
-	end
+local DrawnLines = {}
+local depth, sdepth = {}, {}
+local lexedUntil = 0
+local firstDrawn, lastDrawn
+
+local function lexerForLine(lineNumber)
+    local stream = Lexer(Editor.Lines[lineNumber] or "")
+    stream.CommentDepth = depth[lineNumber - 1] or 0
+    stream.StringDepth = sdepth[lineNumber - 1] or 0
+    return stream
+end
+
+local function recordDepth(lineNumber, stream)
+    depth[lineNumber] = stream.CommentDepth
+    sdepth[lineNumber] = stream.StringDepth
+    if lineNumber == lexedUntil + 1 then lexedUntil = lineNumber end
+end
+
+local function ensureLexedThrough(target)
+    while lexedUntil < target do
+        local number = lexedUntil + 1
+        local line = Editor.Lines[number] or ""
+        if (depth[number - 1] or 0) > 0 or (sdepth[number - 1] or 0) > 0
+            or find(line, "[[", 1, true) or match(line, "%[=+%[") then
+            local stream = lexerForLine(number)
+            while not stream.EOF() do stream.Next() end
+            recordDepth(number, stream)
+        else
+            depth[number], sdepth[number] = 0, 0
+            lexedUntil = number
+        end
+    end
+end
+
+local function DrawTokens()
+    local beginLine = max(1, floor(TextArea.CanvasPosition.Y / CharHeight) - 1)
+    local endLine = min(#Editor.Lines, ceil((TextArea.CanvasPosition.Y + TextArea.AbsoluteWindowSize.Y) / CharHeight) + 2)
+    if beginLine == firstDrawn and endLine == lastDrawn then return end
+    firstDrawn, lastDrawn = beginLine, endLine
+    for number, row in pairs(DrawnLines) do
+        if number < beginLine or number > endLine then
+            row.label:Destroy()
+            for _, token in ipairs(row.tokens) do
+                tokens[token] = nil
+                token:Destroy()
+            end
+            DrawnLines[number] = nil
+        end
+    end
+    ensureLexedThrough(beginLine - 1)
+    for number = beginLine, endLine do
+        if not DrawnLines[number] then
+            local x, y = 0, number - 1
+            local label = newInst("TextLabel")
+            label.BorderSizePixel = 0
+            label.TextColor3 = Color3_fromRGB(144, 145, 139)
+            label.BackgroundTransparency = 1
+            label.Size = udim2(1, 0, 0, CharHeight)
+            label.Position = udim2(0, 0, 0, y * CharHeight)
+            label.Font = Options.Font
+            label.TextSize = Options.FontSize
+            label.TextXAlignment = "Right"
+            label.Text = tostring(number)
+            label.ZIndex = baseZIndex
+            label.Parent = Gutter
+            local row = {label = label, tokens = {}}
+            DrawnLines[number] = row
+            ensureLexedThrough(number - 1)
+            local stream = lexerForLine(number)
+            while not stream.EOF() do
+                local token = stream.Next()
+                local value = token.Value
+                local expanded = gsub(value, tab, TabText)
+                local tokenType = token.TypeName
+                if find(" \t\r\n", value, 1, true) == nil then
+                    local color = (tokenType == "Identifier" or tokenType == "Symbol") and "Text" or tokenType
+                    row.tokens[#row.tokens + 1] = NewToken(expanded, color, Place.new(x, y), Tokens)
+                end
+                x += #expanded
+            end
+            recordDepth(number, stream)
+        end
+    end
+end
+Connect(TextArea.Changed, function(property)
+    if property == "CanvasPosition" or property == "AbsoluteWindowSize" then DrawTokens() end
+end)
+
+local function ClearTokensAndSelection()
+    table_clear(depth)
+    table_clear(sdepth)
+    table_clear(DrawnLines)
+    table_clear(tokens)
+    lexedUntil = 0
+    firstDrawn, lastDrawn = nil, nil
+    ClearAllChildren(Tokens)
+    ClearAllChildren(Selection)
+    ClearAllChildren(Gutter)
+end
+
+local function SetContent(Content)
+    Editor.Content = Content
+    table_clear(Editor.PlaceCache)
+    Editor.Lines = Split(Content, newline)
+    local canvasWidth = 0
+    for _, line in ipairs(Editor.Lines) do
+        canvasWidth = max(canvasWidth, #gsub(line, tab, TabText) * CharWidth)
+    end
+    ClearTokensAndSelection()
+    TextArea.CanvasSize = udim2(0, max(canvasWidth + 14, TextArea.AbsoluteWindowSize.X), 0,
+        (#Editor.Lines - 1) * CharHeight + TextArea.AbsoluteWindowSize.Y)
+    DrawTokens()
+    ContentChangedEvent:Fire(Editor.Content)
+end
+
+local function Write(Content, Start, End)
+    SetContent(sub(Editor.Content, 1, Start) .. Content .. sub(Editor.Content, End + 1))
+end
 	local function UpdateSelection()
 		ClearAllChildren(Selection)
 		Selection.ZIndex = (Themes[Options.Theme].SelectionColor) and 2 or 1 + baseZIndex
@@ -958,44 +929,33 @@ function EditorLib.Initialize(Frame, Options)
 		else
 			LineSelection.Visible = false
 		end
-		local Index = 0
-		local Start = #gsub(sub(Editor.Content, 1, Editor.Selection.Start), tab, TabText)
-		local End = #gsub(sub(Editor.Content, 1, Editor.Selection.End), tab, TabText)
-		for LineNumber, Line in ipairs(Editor.Lines) do
-			Line = gsub(Line, tab, TabText)
-			local StartX = Start - Index
-			local EndX = End - Index
-			local Y = LineNumber - 1
-			local GoesOverLine = false
-			local SLine = #Line
-			StartX = StartX < 0 and 0 or StartX
-			if EndX > SLine then
-				GoesOverLine = true
-				EndX = SLine
-			end
-			local Width = EndX - StartX
-			if GoesOverLine then
-				Width += .5
-			end
-			if Width > 0 then
-				local color = Themes[Options.Theme].SelectionColor
-				local SelectionSegment = newInst(color and "TextLabel" or "Frame")
-				SelectionSegment.BorderSizePixel = 0
-				if color then
-					SelectionSegment.TextColor3 = color
-					SelectionSegment.Font = Options.Font
-					SelectionSegment.TextSize = Options.FontSize
-					SelectionSegment.Text = sub(Line, StartX + 1, EndX)
-					SelectionSegment.TextXAlignment = "Left"
-					SelectionSegment.ZIndex = baseZIndex
-				end
-				SelectionSegment.BackgroundColor3 = Themes[Options.Theme].SelectionBackground
-				SelectionSegment.Size = udim2(0, CharWidth * Width, 0, CharHeight)
-				SelectionSegment.Position = udim2(0, StartX * CharWidth, 0, Y * CharHeight)
-				SelectionSegment.Parent = Selection
-			end
-			Index += SLine + 1
-		end
+if Editor.Selection.Start ~= Editor.Selection.End then
+    local startPlace = Place.fromIndex(Editor, Editor.Selection.Start)
+    local endPlace = Place.fromIndex(Editor, Editor.Selection.End)
+    for y = startPlace.Y, endPlace.Y do
+        local line = gsub(Editor.Lines[y + 1] or "", tab, TabText)
+        local startX = y == startPlace.Y and startPlace.X or 0
+        local endX = y == endPlace.Y and endPlace.X or #line
+        local width = endX - startX + (y < endPlace.Y and 0.5 or 0)
+        if width > 0 then
+            local color = Themes[Options.Theme].SelectionColor
+            local segment = newInst(color and "TextLabel" or "Frame")
+            segment.BorderSizePixel = 0
+            if color then
+                segment.TextColor3 = color
+                segment.Font = Options.Font
+                segment.TextSize = Options.FontSize
+                segment.Text = sub(line, startX + 1, endX)
+                segment.TextXAlignment = "Left"
+                segment.ZIndex = baseZIndex
+            end
+            segment.BackgroundColor3 = Themes[Options.Theme].SelectionBackground
+            segment.Size = udim2(0, CharWidth * width, 0, CharHeight)
+            segment.Position = udim2(0, startX * CharWidth, 0, y * CharHeight)
+            segment.Parent = Selection
+        end
+    end
+end
 		local NewY = Caret.Position.Y.Offset
 		local MinBoundsY = TextArea.CanvasPosition.Y
 		local MaxBoundsY = MinBoundsY + TextArea.AbsoluteWindowSize.Y - CharHeight
@@ -1058,9 +1018,13 @@ function EditorLib.Initialize(Frame, Options)
 			},
 			LastKeyCode = false
 		})
-		if #Editor.RedoStack > 0 then
-			table_clear(Editor.RedoStack)
-		end
+local totalBytes = 0
+for _, snapshot in ipairs(Editor.UndoStack) do totalBytes += #snapshot.Content end
+while #Editor.UndoStack > 1 and (#Editor.UndoStack > 64 or totalBytes > 16 * 1024 * 1024) do
+    local removed = table_remove(Editor.UndoStack, 1)
+    totalBytes -= #removed.Content
+end
+if #Editor.RedoStack > 0 then table_clear(Editor.RedoStack) end
 	end
 	local function Undo()
 		local UndoStack = Editor.UndoStack
@@ -1344,9 +1308,11 @@ function EditorLib.Initialize(Frame, Options)
 				obj[key] = Themes[theme][value]
 			end
 		end
-		Options.Theme = theme
-		ClearTokensAndSelection()
-		updateMarkers()
+Options.Theme = theme
+Theme = Themes[theme]
+ClearTokensAndSelection()
+DrawTokens()
+updateMarkers()
 	end
 	function Editor.HighlightError(Visible, Line, Msg)
 		if Visible then
@@ -1649,6 +1615,21 @@ local function DebugScriptAt(o, fl)
     return table.concat(out, "\n")
 end
 
+local cacheOrder, cacheBytes = {}, 0
+local function cacheDocument(id, text)
+    local maxBytes = 8 * 1024 * 1024
+    if #text > maxBytes then return end
+    if cache[id] then return end
+    while #cacheOrder > 0 and (#cacheOrder >= 16 or cacheBytes + #text > maxBytes) do
+        local old = table_remove(cacheOrder, 1)
+        cacheBytes -= #cache[old]
+        cache[old] = nil
+    end
+    cache[id] = text
+    cacheOrder[#cacheOrder + 1] = id
+    cacheBytes += #text
+end
+
 local function openScript(o)
 	CurrentScript = o
     EditorGrid.Text = ""
@@ -1657,7 +1638,9 @@ local function openScript(o)
     if cache[id] then
         ScriptEditor.SetContent(cache[id])
     else
-        local guid = tostring(gethiddenproperty(o, "ScriptGuid") or "") == "" and "{Couldn't grab SGUID}" or "{Couldn't grab SGUID}"
+local ok, rawGuid = pcall(gethiddenproperty, o, "ScriptGuid")
+local guid = ok and rawGuid ~= nil and tostring(rawGuid) or ""
+if guid == "" then guid = "{Couldn't grab SGUID}" end
     	local path
     	if not o:IsDescendantOf(game) then
         	local ancestors = {}
@@ -1775,11 +1758,12 @@ local function openScript(o)
                 end
             end
         end
-        cache[id] = decompiled
-        task.wait(0)
-        ScriptEditor.SetContent(cache[id])
+if type(decompiled) ~= "string" then decompiled = "-- No source available." end
+cacheDocument(id, decompiled)
+if CurrentScript ~= o then return end
+ScriptEditor.SetContent(decompiled)
     end
-    Title.Text = "[Script Viewer] Viewing: " .. o.Name
+if CurrentScript == o then Title.Text = "[Script Viewer] Viewing: " .. o.Name end
 end
 
 Connect(OpenScript_Bindable.Event, function(object)
@@ -1795,7 +1779,7 @@ Connect(SaveScript.Activated, function()
 		end
 		fileName ..= ".lua"
 		pathName = "DEXV5\\Scripts\\" .. fileName
-		writefile(fileName, ScriptEditor.Content)
+writefile(pathName, ScriptEditor.Content)
 	end
 end)
 
@@ -1808,14 +1792,12 @@ Connect(ClearScript.Activated, function()
 	ScriptEditor.SetContent("")
 	TxtArea.CanvasPosition = Vector2_zero
 	Title.Text = "[Script Viewer]"
-	Clear()
 end)
 
 Connect(DebugScript.Activated, function()
 	if not Title.Text:find("Viewing") then return end
-	local FullLine = #string.split(ScriptEditor.Content, "\n")
-    ScriptEditor.SetContent("")
-	ScriptEditor.SetContent(DebugScriptAt(CurrentScript, FullLine))
+local FullLine = #ScriptEditor.Lines
+ScriptEditor.SetContent(DebugScriptAt(CurrentScript, FullLine) or "")
 end)
 
 Connect(CloseEditor.Activated, function()
