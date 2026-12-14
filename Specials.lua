@@ -28,21 +28,45 @@ local InitScript = rawget(getfenv(gethiddenprop), "script")
 local Bindables = WaitForChild(Dex, "Bindables", 300)
 local GetSpecials_Bindable = WaitForChild(Bindables, "GetSpecials", 300)
 -- < Libraries > --
-local Api = {
-	Dump = JSONDecode(HttpService, game:HttpGet("https://raw.githubusercontent.com/Cesare0328/DEXV5/refs/heads/main/API-DUMP.JSON"))
-}
-
-Api.Dump.Properties = {}
-
-for _, Class in next, Api.Dump.Classes do
-	local A = Class.Members
-	Api.Dump.Properties[Class.Name] = {}
-	for _, Member in next, A do
-		if Member.MemberType == "Property" then
-			Api.Dump.Properties[Class.Name][Member.Name] = Member.ValueType.Name
-		end
-	end
+local apiDump, apiPropertyTypes, loadingApi, apiFailure
+local function getApiDump()
+    if apiDump then return apiDump end
+    if loadingApi then
+        repeat task.wait() until not loadingApi
+        if apiDump then return apiDump end
+        error(tostring(apiFailure))
+    end
+    loadingApi = true
+    local ok, decoded = pcall(function()
+        local raw = game:HttpGet("https://raw.githubusercontent.com/Cesare0328/DEXV5/refs/heads/main/API-DUMP.JSON")
+        local result = JSONDecode(HttpService, raw)
+        assert(type(result) == "table" and type(result.Classes) == "table", "Invalid DEX API dump")
+        return result
+    end)
+    if ok then apiDump = decoded else apiFailure = decoded end
+    loadingApi = false
+    if not ok then error(tostring(apiFailure)) end
+    return apiDump
 end
+
+local function getApiPropertyType(className, propertyName)
+    if not apiPropertyTypes then
+        local index = {}
+        for _, class in ipairs(getApiDump().Classes) do
+            local properties = {}
+            for _, member in ipairs(class.Members) do
+                if member.MemberType == "Property" then
+                    properties[member.Name] = member.ValueType.Name
+                end
+            end
+            index[class.Name] = properties
+        end
+        apiPropertyTypes = index
+    end
+    local properties = apiPropertyTypes[className]
+    return properties and properties[propertyName]
+end
+local propertyListCache = {}
 
 local Xml = {
 	start = '<roblox xmlns:xmime="https://www.w3.org/2005/05/xmlmime" xmlns:xsi="https://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://www.roblox.com/roblox.xsd" version="4">'..newline..'<Meta name="ExplicitAutoJoints">true</Meta>'..newline..'<External>null</External>'..newline..'<External>nil</External>',
@@ -411,7 +435,7 @@ function Property:get(p1, p2, Value)
 	if Value ~= nil then
 		ValueType = typeof(Value)
 	elseif Value == nil then
-		ValueType = Api.Dump.Properties[p1.ClassName][p2]
+ValueType = getApiPropertyType(p1.ClassName, p2)
 	end
 	if typeof(ValueType) ~= "string" then
 		ValueType = "string"
@@ -457,15 +481,19 @@ local Specials = {
 	fireclickdetector = fireclickdetector,
 	firetouchinterest = firetouchinterest,
 	fireproximityprompt = fireproximityprompt,
-	getpropertylist = function(p1)
-		local props = ReflectionService:GetPropertiesOfClass(p1.className) -- HAS to be className and NOT ClassName
-		if not props then return {} end
-		local names = table.create(#props)
-		for i, p in props do
-			names[i] = p.Name
-		end
-	return names
-	end,
+getApiDump = getApiDump,
+getpropertylist = function(p1)
+    local className = p1.className
+    local names = propertyListCache[className]
+    if not names then
+        local props = ReflectionService:GetPropertiesOfClass(className)
+        if not props then return {} end
+        names = table.create(#props)
+        for i, p in props do names[i] = p.Name end
+        propertyListCache[className] = names
+    end
+    return table.clone(names)
+end,
 	getinstancelist = getinstances or getinstancelist,
 	writeinstance = function(p1, p2)
 		local A, B = Class:new(p1.ClassName)
