@@ -49,8 +49,7 @@ local checkrbxlocked = Specials.checkrbxlocked
 local Stepped = RunService.Stepped
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = cloneref(WaitForChild(LocalPlayer, "PlayerGui", 300))
-local Searched, WhitelistedFocus, ActiveNotification, FPSDebounce, OldMouseIco, MouseLockButton, OutputSize, BlinkerConnection, SearchLoading = false, false, false, false, UserInputService.MouseIconEnabled, nil, 0, nil, nil
-local DebounceTask = nil
+local Searched, WhitelistedFocus, ActiveNotification, FPSDebounce, OldMouseIco, MouseLockButton, OutputSize, SearchLoading = false, false, false, false, UserInputService.MouseIconEnabled, nil, 0, nil
 local ViewingObject = false
 local ContextMenuHovered = false
 local MatchWholeWordToggle, MatchCaseToggle = false, false
@@ -165,7 +164,18 @@ local GuiColor = {
 	TitleBackground = Color3.fromRGB(10, 10, 15)
 }
 -- Icon map constants
-while not getgenv().AssetsCached == true do task.wait() end
+do
+local assetDeadline = os.clock() + 120
+while not getgenv().AssetsCached do
+    if getgenv().DexAssetCacheError then
+        error("DEX asset initialization failed: " .. tostring(getgenv().DexAssetCacheError))
+    end
+    if os.clock() >= assetDeadline then
+        error("DEX asset initialization timed out")
+    end
+    task.wait(0.1)
+end
+end
 local Folder = "DEXV5\\Assets\\" 
 local ActionTextures = {
     Copy = {getcustomasset(Folder .. "icon_regions_copy.png"), getcustomasset(Folder .. "icon_regions_copy.png")},
@@ -251,21 +261,66 @@ if ScreenGui and ScreenGui.Parent then
 end
 end
 
-local function AddToOutput(Type, Message)
-local MessageLabel = Dex.Console.Output.TextLabel:Clone()
-local ImageType = Dex.Console.Output.ImageLabel:Clone()
-local ColorType = GuiColor[Type]
-local Color = string.format("rgb(%d,%d,%d)", math.floor(ColorType.R * 255), math.floor(ColorType.G * 255), math.floor(ColorType.B * 255))
-MessageLabel.Text = string.format('<font color="%s">' .. Message .. '</font>', Color)
-MessageLabel.TextTransparency = 0
-ImageType.Image = getcustomasset("DEXV5\\Assets\\" .. string.lower(Type) .. ".png")
-MessageLabel.Position = UDim2.new(0, 25, 0, OutputSize)
-ImageType.Position = UDim2.new(0, 0, 0, OutputSize)
-ImageType.ImageTransparency = 0
-ImageType.Parent = Dex.Console.Output
-MessageLabel.Parent = Dex.Console.Output
-OutputSize += (MessageLabel.TextBounds.Y + 5)
-Dex.Console.Output.CanvasSize = UDim2.new(0, 0, 0, OutputSize)
+local AddToOutput, refreshConsole, exportConsole
+do
+    local rows = {}
+    local MAX_ROWS = 1000
+    local function layoutRow(row, query)
+        local shown = query == "" or string.find(string.lower(row.message), query, 1, true) ~= nil
+        row.label.Visible = shown
+        row.icon.Visible = shown
+        if shown then
+            row.label.Position = UDim2.new(0, 25, 0, OutputSize)
+            row.icon.Position = UDim2.new(0, 0, 0, OutputSize)
+            OutputSize += row.label.TextBounds.Y + 5
+        end
+    end
+    local function queryText()
+        return string.lower(Dex.Console.SearchBar.TextBox.Text)
+    end
+    function refreshConsole()
+        OutputSize = 0
+        local query = queryText()
+        for _, row in ipairs(rows) do layoutRow(row, query) end
+        Dex.Console.Output.CanvasSize = UDim2.new(0, 0, 0, OutputSize)
+    end
+    function exportConsole()
+        local lines = table.create(#rows)
+        for i, row in ipairs(rows) do lines[i] = row.kind .. " --> " .. row.message end
+        return table.concat(lines, "\n")
+    end
+    function AddToOutput(Type, Message)
+        local output = Dex.Console.Output
+        local label = output.TextLabel:Clone()
+        local icon = output.ImageLabel:Clone()
+        label.Name, icon.Name = "ConsoleMessage", "ConsoleIcon"
+        local color = GuiColor[Type] or GuiColor.Text
+        local rgb = string.format("rgb(%d,%d,%d)", math.floor(color.R * 255), math.floor(color.G * 255), math.floor(color.B * 255))
+        local raw = tostring(Message)
+        local escaped = raw:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+        label.RichText = true
+        label.Text = string.format('<font color="%s">%s</font>', rgb, escaped)
+        label.TextTransparency = 0
+        icon.ImageTransparency = 0
+        icon.Image = getcustomasset("DEXV5\\Assets\\" .. string.lower(Type) .. ".png")
+        icon.Parent, label.Parent = output, output
+        local row = {label = label, icon = icon, kind = Type, message = raw}
+        rows[#rows + 1] = row
+        if #rows > MAX_ROWS then
+            -- Prune in batches to avoid a full relayout on every subsequent log.
+            for i = 1, 100 do
+                rows[i].label:Destroy()
+                rows[i].icon:Destroy()
+            end
+            local remaining = #rows - 100
+            table.move(rows, 101, #rows, 1)
+            for i = remaining + 1, remaining + 100 do rows[i] = nil end
+            refreshConsole()
+        else
+            layoutRow(row, queryText())
+            output.CanvasSize = UDim2.new(0, 0, 0, OutputSize)
+        end
+    end
 end
 
 local function GetScriptName()
@@ -356,7 +411,14 @@ local function GetFormattedDateTime(savefile)
     return string.format("%d %s, %d | %s", day, month, year, time)
 end
 
-local function SetSelectionBox2D(TargetGui)
+local SetSelectionBox2D
+do
+local highlightConnections = {}
+function SetSelectionBox2D(TargetGui)
+    for _, connection in ipairs(highlightConnections) do
+        connection:Disconnect()
+    end
+    table.clear(highlightConnections)
     if not TargetGui then
         if Dex and Dex:FindFirstChild("SelectionBox2D") then
             local HighlightFrame = Dex.SelectionBox2D:FindFirstChildWhichIsA("Frame")
@@ -390,17 +452,20 @@ local function SetSelectionBox2D(TargetGui)
         HighlightFrame.Visible = true
     end
     UpdateHighlight()
-    TargetGui:GetPropertyChangedSignal("Size"):Connect(UpdateHighlight)
-    TargetGui:GetPropertyChangedSignal("Position"):Connect(UpdateHighlight)
-    TargetGui:GetPropertyChangedSignal("AnchorPoint"):Connect(UpdateHighlight)
-    TargetGui:GetPropertyChangedSignal("ZIndex"):Connect(UpdateHighlight)
-    TargetGui.AncestryChanged:Connect(function()
-        if TargetGui.Parent and TargetGui.Parent:IsA("ScreenGui") then
-            SelectionBox2D.IgnoreGuiInset = TargetGui.Parent.IgnoreGuiInset
-        end
-        UpdateHighlight()
-    end)
+for _, property in ipairs({"Size", "Position", "AnchorPoint", "ZIndex", "AbsoluteSize"}) do
+    table.insert(highlightConnections, TargetGui:GetPropertyChangedSignal(property):Connect(UpdateHighlight))
+end
+table.insert(highlightConnections, TargetGui.AncestryChanged:Connect(function()
+    if TargetGui.Parent and TargetGui.Parent:IsA("ScreenGui") then
+        SelectionBox2D.IgnoreGuiInset = TargetGui.Parent.IgnoreGuiInset
+    end
+    UpdateHighlight()
+end))
+table.insert(highlightConnections, TargetGui.Destroying:Connect(function()
+    SetSelectionBox2D(nil)
+end))
     return HighlightFrame
+end
 end
 
 local barActive, activeOptions = false, {}
@@ -1183,10 +1248,25 @@ local headerFrame = Create('Frame',{
 	})
 })
 MainExplorerTitle = headerFrame.TextLabel
-RunService.Heartbeat:Connect(function()
-	MainExplorerTitle.Text = "Explorer | Instances: " .. settings()["Diagnostics"].InstanceCount
-	Dex.Console.Data.Text = GetFormattedDateTime()
+do
+local headerElapsed = 1
+local headerConnection
+headerConnection = RunService.Heartbeat:Connect(function(dt)
+    headerElapsed += dt
+    if headerElapsed < 1 then return end
+    headerElapsed %= 1
+    if not Dex.Parent then
+        headerConnection:Disconnect()
+        return
+    end
+    if explorerPanel.Visible then
+        MainExplorerTitle.Text = "Explorer | Instances: " .. settings()["Diagnostics"].InstanceCount
+    end
+    if Dex.Console.Visible then
+        Dex.Console.Data.Text = GetFormattedDateTime()
+    end
 end)
+end
 
 local explorerFilter = Create('TextBox', {
     PlaceholderText = "Filter Instances",
@@ -1745,157 +1825,16 @@ local getTextWidth do
 	end
 end
 
-local nameScanned, TreeList, NodeLookup, QuickButtons, nodeWidth = false, {}, {}, {}, 0
+local TreeList, NodeLookup, QuickButtons, nodeWidth = {}, {}, {}, 0
+local treeState = {indices = {}, initializing = true}
 
 function findObjectIndex(targetObject)
-    for i = 1, #TreeList do
-        if TreeList[i] and TreeList[i].Object == targetObject then
-            return i
-        end
-    end
-    return nil
+    return treeState.indices[targetObject]
 end
 
 function filteringInstances()
-	return (explorerFilter.Text ~= "" and explorerFilter.Text ~= "Filter Instances") and true or false
-end
-
-function lookForAName(obj, lowerName, originalName)
-    for _, v in ipairs(GetChildren(obj)) do
-        local vName = v.Name
-        local checkName = MatchCaseToggle and vName or string.lower(vName)
-        if (MatchWholeWordToggle and checkName == lowerName) or (not MatchWholeWordToggle and string.find(checkName, lowerName, 1, true)) then 
-            nameScanned = true
-            return
-        end
-        lookForAName(v, lowerName, originalName)
-        if nameScanned then return end
-    end
-end
-
-function scanName(Obj)
-    nameScanned = false
-    local ObjName = Obj.Name
-    local Filter = explorerFilter.Text
-    local LowerFilter = MatchCaseToggle and Filter or string.lower(Filter)
-    local CheckName = MatchCaseToggle and ObjName or string.lower(ObjName)
-    local IsPropSearch = string.find(Filter, "=") ~= nil
-
-    if IsPropSearch then
-        local Prop, Value
-        if string.find(Filter, "^%s*[Tt][Aa][Gg]=") or string.find(Filter, "^%s*[Aa][Tt][Tt][Rr][Ii][Bb][Uu][Tt][Ee]=") then
-            Prop, Value = string.match(Filter, "^%s*([^=]+)=(.+)%s*$")
-        else
-            Prop, Value = string.match(Filter, "^%s*([^=]+)=(.+)%s*$")
-        end
-        if Prop and Value then
-            local LowerProp = string.lower(Prop)
-            local LowerValue = string.lower(Value)
-            local ParsedValue
-            local CanCheckProp = true
-            if LowerProp == "tag" then
-                -- No parsing needed, Value as is
-            elseif LowerProp == "attribute" then
-                -- Same here gng
-            elseif LowerProp == "locked" then
-                if LowerValue == "true" then
-                    ParsedValue = true
-                elseif LowerValue == "false" then
-                    ParsedValue = false
-                else
-                    CanCheckProp = false
-                end
-            else
-                if LowerValue == "true" then
-                    ParsedValue = true
-                elseif LowerValue == "false" then
-                    ParsedValue = false
-                elseif tonumber(Value) then
-                    ParsedValue = tonumber(Value)
-                else
-                    ParsedValue = Value
-                end
-            end
-            if CanCheckProp then
-                if LowerProp == "tag" then
-                    if CollectionService:HasTag(Obj, Value) then
-                        nameScanned = true
-                    end
-                elseif LowerProp == "locked" then
-                    local success, result = pcall(function()
-                        return checkrbxlocked(Obj) == ParsedValue
-                    end)
-                    if success and result then
-                        nameScanned = true
-                    end
-                elseif LowerProp == "attribute" then
-                    if Obj:GetAttribute(Value) ~= nil then
-                        nameScanned = true
-                    end
-                else
-                    local success, result = pcall(function()
-                        return Obj[Prop] == ParsedValue
-                    end)
-                    if success and result then
-                        nameScanned = true
-                    end
-                end
-            end
-            if (MatchWholeWordToggle and CheckName == LowerFilter) or (not MatchWholeWordToggle and string.find(CheckName, LowerFilter, 1, true)) then
-                nameScanned = true
-            end
-            if not nameScanned then
-                for _, v in ipairs(GetChildren(Obj)) do
-                    local propMatch = false
-                    if LowerProp == "tag" then
-                        propMatch = CollectionService:HasTag(v, Value)
-                    elseif LowerProp == "attribute" then
-                        propMatch = v:GetAttribute(Value) ~= nil
-                    else
-                        local success, result = pcall(function()
-                            if not CanCheckProp then
-                                return false
-                            end
-                            if LowerProp == "locked" then
-                                return checkrbxlocked(v) == ParsedValue
-                            else
-                                return v[Prop] == ParsedValue
-                            end
-                        end)
-                        if success then
-                            propMatch = result
-                        end
-                    end
-                    if propMatch then
-                        nameScanned = true
-                        break
-                    end
-                    local ChildCheckName = MatchCaseToggle and v.Name or string.lower(v.Name)
-                    if (MatchWholeWordToggle and ChildCheckName == LowerFilter) or (not MatchWholeWordToggle and string.find(ChildCheckName, LowerFilter, 1, true)) then
-                        nameScanned = true
-                        break
-                    end
-                    if scanName(v) then
-                        nameScanned = true
-                        break
-                    end
-                end
-            end
-        else
-            if (MatchWholeWordToggle and CheckName == LowerFilter) or (not MatchWholeWordToggle and string.find(CheckName, LowerFilter, 1, true)) then
-                nameScanned = true
-            else
-                lookForAName(Obj, LowerFilter, Filter)
-            end
-        end
-    else
-        if (MatchWholeWordToggle and CheckName == LowerFilter) or (not MatchWholeWordToggle and string.find(CheckName, LowerFilter, 1, true)) then
-            nameScanned = true
-        else
-            lookForAName(Obj, LowerFilter, Filter)
-        end
-    end
-    return nameScanned
+    local text = explorerFilter.Text
+    return text ~= "" and text ~= "Filter Instances"
 end
 
 function updateActions()
@@ -1905,27 +1844,103 @@ function updateActions()
 end
 
 do
-	local function pollingwait(sec)
-        local old = os.clock()
-        while os.clock() - old < sec do end
-	end
-	local function r(t, isSearch)
-		for i = 1,#t do
-			coroutine.wrap(function()
-				if not filteringInstances() or scanName(t[i].Object) then
-					table.insert(TreeList, t[i])
-					local w = (t[i].Depth)*(2+ENTRY_PADDING+GUI_SIZE) + 2 + ENTRY_SIZE + 4 + getTextWidth(t[i].Object.Name) + 4
-					if w > nodeWidth then
-						nodeWidth = w
-					end
-					if t[i].Expanded or filteringInstances() then
-						r(t[i])
-					end
-				end
-			end)()
-			if isSearch then task.wait(0.00000001) end
-		end
-	end
+local function compileInstanceFilter()
+    if not filteringInstances() then return nil end
+    local query = explorerFilter.Text
+    local matchCase = MatchCaseToggle
+    local wholeWord = MatchWholeWordToggle
+    local nameQuery = matchCase and query or string.lower(query)
+    local property, value = string.match(query, "^%s*([^=]+)=(.+)%s*$")
+    local key, parsed, valid
+    if property then
+        key = string.lower(property)
+        local lowerValue = string.lower(value)
+        valid = true
+        if key == "tag" or key == "attribute" then
+            parsed = value
+        elseif lowerValue == "true" then
+            parsed = true
+        elseif lowerValue == "false" then
+            parsed = false
+        elseif key == "locked" then
+            valid = false
+        else
+            parsed = tonumber(value) or value
+        end
+    end
+    local function matchProperty(object)
+        if key == "tag" then
+            return CollectionService:HasTag(object, value)
+        elseif key == "attribute" then
+            return object:GetAttribute(value) ~= nil
+        elseif key == "locked" then
+            return checkrbxlocked(object) == parsed
+        end
+        return object[property] == parsed
+    end
+    return function(object)
+        local name = object.Name
+        if not matchCase then name = string.lower(name) end
+        if wholeWord then
+            if name == nameQuery then return true end
+        elseif string.find(name, nameQuery, 1, true) then
+            return true
+        end
+        if valid then
+            local ok, result = pcall(matchProperty, object)
+            return ok and result == true
+        end
+        return false
+    end
+end
+
+    local function appendNode(node, widths)
+        TreeList[#TreeList + 1] = node
+        treeState.indices[node.Object] = #TreeList
+        local name = node.Object.Name
+        local width = widths[name]
+        if width == nil then
+            width = getTextWidth(name)
+            widths[name] = width
+        end
+        local w = node.Depth * (2 + ENTRY_PADDING + GUI_SIZE) + 2 + ENTRY_SIZE + 4 + width + 4
+        if w > nodeWidth then nodeWidth = w end
+    end
+
+    local function r(root, matcher, widths)
+        if not root then return end
+        local stack = {}
+        for i = #root, 1, -1 do stack[#stack + 1] = root[i] end
+        if not matcher then
+            while #stack > 0 do
+                local node = stack[#stack]
+                stack[#stack] = nil
+                appendNode(node, widths)
+                if node.Expanded then
+                    for i = #node, 1, -1 do stack[#stack + 1] = node[i] end
+                end
+            end
+            return
+        end
+        -- Collect preorder once; propagate matching descendants in reverse order.
+        local order, matches = {}, {}
+        while #stack > 0 do
+            local node = stack[#stack]
+            stack[#stack] = nil
+            order[#order + 1] = node
+            for i = #node, 1, -1 do stack[#stack + 1] = node[i] end
+        end
+        for i = #order, 1, -1 do
+            local node = order[i]
+            if matcher(node.Object) or matches[node] then
+                matches[node] = true
+                if node.Parent then matches[node.Parent] = true end
+            end
+        end
+        for _, node in ipairs(order) do
+            if matches[node] then appendNode(node, widths) end
+        end
+    end
 
 	function rawUpdateSize()
 		scrollBarH.TotalSpace = nodeWidth
@@ -1943,24 +1958,22 @@ do
 		scrollBar:Update()
 	end
 
-	function rawUpdateList(isSearch)
-		TreeList = {}
-		nodeWidth = 0
-		r(NodeLookup[workspace.Parent], isSearch)
-		r(NodeLookup[DexOutput], isSearch)
-		if NilStorageEnabled then
-			r(NodeLookup[NilStorage], isSearch)
-		end
-		if RunningScriptsStorageEnabled then
-			r(NodeLookup[RunningScriptsStorage], isSearch)
-		end
-		rawUpdateSize()
-		updateActions()
-	end
+function rawUpdateList(_isSearch)
+    table.clear(TreeList)
+    table.clear(treeState.indices)
+    nodeWidth = 0
+    local matcher, widths = compileInstanceFilter(), {}
+    r(NodeLookup[workspace.Parent], matcher, widths)
+    r(NodeLookup[DexOutput], matcher, widths)
+    if NilStorageEnabled then r(NodeLookup[NilStorage], matcher, widths) end
+    if RunningScriptsStorageEnabled then r(NodeLookup[RunningScriptsStorage], matcher, widths) end
+    rawUpdateSize()
+    updateActions()
+end
 
 	local updatingList = false
 	function updateList()
-		if updatingList or filteringInstances() then return end
+if treeState.initializing or updatingList or filteringInstances() then return end
 		updatingList = true
 		task.defer(function()
 			updatingList = false
@@ -1970,7 +1983,7 @@ do
 
 	local updatingScroll = false
 	function updateScroll()
-		if updatingScroll then return end
+if treeState.initializing or updatingScroll then return end
 		updatingScroll = true
 		task.defer(function()
 			updatingScroll = false
@@ -1982,7 +1995,8 @@ end
 local Selection 
 
 do
-	local SelectionList, SelectionSet, Updates = {}, {}, true
+local SelectionList, SelectionSet, Updates = {}, {}, true
+local pendingList, pendingScroll = false, false
 
 	Selection = {
 		Selected = SelectionSet,
@@ -2019,10 +2033,8 @@ do
 			for i = 1,#SelectionList do
 				local object = SelectionList[i]
 				local node = NodeLookup[object]
-				if node then
-					node.Selected = false
-					SelectionSet[object] = nil
-				end
+if node then node.Selected = false end
+SelectionSet[object] = nil
 			end
 
 			SelectionList = {}
@@ -2034,44 +2046,51 @@ do
 			lupdate = l or lupdate
 			supdate = s or supdate
 		end
-		if lupdate then
-			rawUpdateList()
-			supdate = true
-		elseif supdate then
-			scrollBar:Update()
-		end
-		if supdate then
-			SelectionChanged_Bindable:Fire()
-			updateActions()
-		end
+if not Updates then
+    pendingList = pendingList or lupdate
+    pendingScroll = pendingScroll or supdate
+    return
+end
+if lupdate then
+    rawUpdateList()
+    supdate = true
+elseif supdate then
+    scrollBar:Update()
+end
+if supdate then
+    SelectionChanged_Bindable:Fire()
+    updateActions()
+end
 	end
 
-	function Selection:Add(object)
-		local l,s = addObject(object)
-		if l then
-			rawUpdateList()
-			if Updates then
-				SelectionChanged_Bindable:Fire()
-				updateActions()
-			end
-		elseif s then
-			scrollBar:Update()
-			if Updates then
-				SelectionChanged_Bindable:Fire()
-				updateActions()
-			end
-		end
-	end
+function Selection:Add(object)
+    local l, s = addObject(object)
+    if not Updates then
+        pendingList = pendingList or l
+        pendingScroll = pendingScroll or s
+        return
+    end
+    if l then rawUpdateList() elseif s then scrollBar:Update() end
+    if l or s then
+        SelectionChanged_Bindable:Fire()
+        updateActions()
+    end
+end
 
-	function Selection:StopUpdates()
-		Updates = false
-	end
+function Selection:StopUpdates()
+    Updates = false
+end
 
-	function Selection:ResumeUpdates()
-		Updates = true
-		SelectionChanged_Bindable:Fire()
-		updateActions()
-	end
+function Selection:ResumeUpdates()
+    Updates = true
+    local listChanged, scrollChanged = pendingList, pendingScroll
+    pendingList, pendingScroll = false, false
+    if listChanged then rawUpdateList() elseif scrollChanged then scrollBar:Update() end
+    if listChanged or scrollChanged then
+        SelectionChanged_Bindable:Fire()
+        updateActions()
+    end
+end
 
 	function Selection:Remove(object,noupdate)
 		if SelectionSet[object] then
@@ -2085,11 +2104,13 @@ do
 						break
 					end
 				end
-				if not noupdate then
-					scrollBar:Update()
-				end
-				SelectionChanged_Bindable:Fire()
-				updateActions()
+if not Updates then
+    pendingScroll = true
+else
+    if not noupdate then scrollBar:Update() end
+    SelectionChanged_Bindable:Fire()
+    updateActions()
+end
 			end
 		end
 	end
@@ -2121,16 +2142,18 @@ do
 				Selection:Set({Obj})
 				SetSelectionBox2D(FindFirstParentAfterScreenGui(Obj))
 				local TargetIndex = findObjectIndex(Selection:Get()[1])
-        		local ScrollIndex = math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2))
-        		scrollBar:ScrollTo(ScrollIndex)
+if TargetIndex then
+    scrollBar:ScrollTo(math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2)))
+end
 			else
 				found = false
 			end
 		end
 		if Selection:Get()[1] and not found then
 			local TargetIndex = findObjectIndex(Selection:Get()[1])
-        	local ScrollIndex = math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2))
-        	scrollBar:ScrollTo(ScrollIndex)
+if TargetIndex then
+    scrollBar:ScrollTo(math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2)))
+end
 		end
 	end
 
@@ -3149,8 +3172,9 @@ function rightClickMenu(sObj)
             rawUpdateList()
 		    if #Selection:Get() == 1 then
 			    local TargetIndex = findObjectIndex(Selection:Get()[1])
-                local ScrollIndex = math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2))
-                scrollBar:ScrollTo(ScrollIndex)
+if TargetIndex then
+    scrollBar:ScrollTo(math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2)))
+end
 		    end
 		elseif option == "Insert Part" then
 			if not Option.Modifiable then
@@ -3353,7 +3377,7 @@ local function cancelSelectDrag()
 end
 
 do
-	local listEntries, nameConnLookup = {}, {}
+local listEntries, nameConnLookup, rowObjects = {}, {}, {}
 
 	local mouseDrag = Create('ImageButton',{
 		Name = "MouseDrag",
@@ -3607,7 +3631,8 @@ do
 					listEntries[i] = entry
 					local expand = entry.IndentFrame.Expand
 					Connect(expand.MouseEnter, function()
-						local node = TreeList[i + self.ScrollIndex]
+local node = TreeList[i + self.ScrollIndex]
+if not node then return end
 						if #node > 0 then
 							if node.Expanded then
 								FindFirstChildOfClass(expand, "ImageLabel").Image = NodeTextures[2]
@@ -3617,7 +3642,8 @@ do
 						end
 					end)
 					Connect(expand.MouseLeave, function()
-						local node = TreeList[i + self.ScrollIndex]
+local node = TreeList[i + self.ScrollIndex]
+if not node then return end
 						if #node > 0 then
 							if node.Expanded then
 								FindFirstChildOfClass(expand, "ImageLabel").Image = NodeTextures[2]
@@ -3627,7 +3653,8 @@ do
 						end
 					end)
 					Connect(expand.MouseButton1Down, function()
-						local node = TreeList[i + self.ScrollIndex]
+local node = TreeList[i + self.ScrollIndex]
+if not node then return end
 						if #node > 0 then
 							node.Expanded = not node.Expanded
 							if node.Object == Dex and node.Expanded then
@@ -3637,7 +3664,8 @@ do
 						end
 					end)
 					Connect(entry.MouseButton1Down, function(x,y)
-						local node = TreeList[i + self.ScrollIndex]
+local node = TreeList[i + self.ScrollIndex]
+if not node then return end
 						DestroyRightClick()
 						if GetAwaiting_Bindable:Invoke() then
 							SetAwaiting_Bindable:Fire(node.Object)
@@ -3694,7 +3722,8 @@ do
 						if not Option.Selectable then return end
 						DestroyRightClick()
 						curSelect = entry
-						local node = TreeList[i + self.ScrollIndex]
+local node = TreeList[i + self.ScrollIndex]
+if not node then return end
 						if GetAwaiting_Bindable:Invoke() then
 							SetAwaiting_Bindable:Fire(node.Object)
 							return
@@ -3705,8 +3734,9 @@ do
 					end)
 					Connect(entry.MouseButton2Up, function()
 						if not Option.Selectable then return end
-						local node = TreeList[i + self.ScrollIndex]
-						if checkMouseInGui(curSelect) then
+local node = TreeList[i + self.ScrollIndex]
+if not node then return end
+if curSelect and checkMouseInGui(curSelect) then
 							rightClickMenu(node.Object)
 						end
 					end)
@@ -3733,31 +3763,39 @@ do
 				entry.IndentFrame.Position = UDim2.new(0,w,0,0)
 				entry.IndentFrame.Size = UDim2.new(1,-w,1,0)
 
-				if nameConnLookup[entry] then
-					Disconnect(nameConnLookup[entry])
-				end
-
-				local text = entry.IndentFrame.EntryText
-				text.Text = tostring(object)
-				nameConnLookup[entry] = Connect(GetPropertyChangedSignal(node.Object, "Name"), function()
-					text.Text = tostring(object)
-				end)
+local text = entry.IndentFrame.EntryText
+if rowObjects[entry] ~= object then
+    if nameConnLookup[entry] then Disconnect(nameConnLookup[entry]) end
+    rowObjects[entry] = object
+    nameConnLookup[entry] = Connect(GetPropertyChangedSignal(object, "Name"), function()
+        text.Text = tostring(object)
+    end)
+end
+text.Text = tostring(object)
 
 				entry.IndentFrame.Transparency = node.Selected and 0 or 1
 				text.TextColor3 = GuiColor[node.Selected and 'TextSelected' or 'Text']
 
 				entry.Size = UDim2.new(0,nodeWidth,0,ENTRY_SIZE)
-			elseif listEntries[i] then
-				listEntries[i].Visible = false
-			end
-		end
-		for i = self.VisibleSpace+1,self.TotalSpace do
-			local entry = listEntries[i]
-			if entry then
-				listEntries[i] = nil
-				Destroy(entry)
-			end
-		end
+    elseif listEntries[i] then
+        local entry = listEntries[i]
+        entry.Visible = false
+        if nameConnLookup[entry] then
+            Disconnect(nameConnLookup[entry])
+            nameConnLookup[entry] = nil
+        end
+        rowObjects[entry] = nil
+    end
+end
+for i, entry in pairs(listEntries) do
+    if i > self.VisibleSpace then
+        if nameConnLookup[entry] then Disconnect(nameConnLookup[entry]) end
+        nameConnLookup[entry] = nil
+        rowObjects[entry] = nil
+        listEntries[i] = nil
+        Destroy(entry)
+    end
+end
 	end
 
 	function scrollBarH.UpdateCallback(self)
@@ -3807,14 +3845,6 @@ local function remove(t,i)
 	return v
 end
 
-local function depth(o)
-	local d = -1
-	while o do
-		o = o.Parent
-		d += 1
-	end
-	return d
-end
 
 local connLookup = {}
 
@@ -3831,9 +3861,7 @@ end
 local function removeObject(object)
 	local objectNode = NodeLookup[object]
 
-	if not objectNode then
-		return
-	end
+if not objectNode or not objectNode.Parent then return end
 
 	local visible = nodeIsVisible(objectNode)
 
@@ -3842,8 +3870,8 @@ local function removeObject(object)
 	local parent = objectNode.Parent
 	remove(parent, objectNode.Index)
 	NodeLookup[object] = nil
-	Disconnect(connLookup[object])
-	connLookup[object] = nil
+if connLookup[object] then Disconnect(connLookup[object]) end
+connLookup[object] = nil
 
 	if visible then
 		updateList()
@@ -3856,9 +3884,9 @@ local function moveObject(object,parent)
 	local objectNode = NodeLookup[object]
 	local parentNode = NodeLookup[parent]
 
-	if not objectNode or not parentNode then
-		return
-	end
+if not objectNode or not parentNode or not objectNode.Parent or objectNode.Parent == parentNode then
+    return
+end
 
 	local visible = nodeIsVisible(objectNode)
 
@@ -3866,16 +3894,17 @@ local function moveObject(object,parent)
 	remove(parent, objectNode.Index)
 	objectNode.Parent = parentNode
 
-	objectNode.Depth = depth(object)
-
-	local function r(node,d)
-		for i = 1,#node do
-			node[i].Depth = d
-			r(node[i],d+1)
-		end
-	end
-
-	r(objectNode, objectNode.Depth + 1)
+objectNode.Depth = (parentNode.Depth or 0) + 1
+local stack = {objectNode}
+while #stack > 0 do
+    local node = stack[#stack]
+    stack[#stack] = nil
+    for i = 1, #node do
+        local child = node[i]
+        child.Depth = node.Depth + 1
+        stack[#stack + 1] = child
+    end
+end
 
 	insert(parentNode, #parentNode+1, objectNode)
 
@@ -3938,6 +3967,7 @@ local function check(object)
 end
 
 local function addObject(object,noupdate)
+    if NodeLookup[object] then return end
 	if object.Parent == game and InstanceBlacklist[object.ClassName] or object.ClassName == '' then
 		return
 	end
@@ -3960,7 +3990,7 @@ local function addObject(object,noupdate)
 		Index = 0,
 		Expanded = false,
 		Selected = false,
-		Depth = depth(object)
+Depth = (parentNode.Depth or 0) + 1
 	}
 
 	connLookup[object] = EventConnect(object.AncestryChanged,function(c, p)
@@ -3985,25 +4015,6 @@ local function addObject(object,noupdate)
 	end
 end
 
-local function makeObject(obj,par)
-	local newObject = Instance.new(obj.ClassName)
-	for i,v in next, obj.Properties do
-		pcall(function()
-			newObject[tostring(v)] = ToPropValue(v.Value, v.Type)
-		end)
-	end
-	newObject.Parent = par
-end
-
-local function writeObject(obj)
-	local newObject = {ClassName = obj.ClassName, Properties = {}}
-	for i,v in next, RbxApi.GetProperties(obj.className) do
-		if v["Name"] ~= "Parent" then
-			table.insert(newObject.Properties,{Name = v["Name"], Type = v["ValueType"], Value = tostring(obj[v["Name"]])})
-		end
-	end
-	return newObject
-end
 
 do
 	NodeLookup[workspace.Parent] = {
@@ -4051,33 +4062,32 @@ do
 		Connect(RunningScriptsStorage.DescendantAdded,addObject)
 		Connect(RunningScriptsStorage.DescendantRemoving,removeObject)
 	end
-	local function ApplyDescendants(o, all)
-		local children
-		if all then
-			children = GetDescendants(o)
-		else
-			children = GetChildren(o)
-		end
-		coroutine.wrap(function()
-			for i = 1, #children do
-				addObject(children[i], true)
-				if not all then ApplyDescendants(children[i]) end
-			end
-		end)()
-		updateList()
-		task.wait(0.000000001)
-	end
-	ApplyDescendants(workspace.Parent)
-	ApplyDescendants(DexOutput, true)
-	if NilStorageEnabled then
-		ApplyDescendants(NilStorage, true)
-	end
-	if RunningScriptsStorageEnabled then
-		ApplyDescendants(RunningScriptsStorage, true)
-	end
-	updateList()
-	scrollBar.VisibleSpace = math.ceil(listFrame.AbsoluteSize.Y/ENTRY_BOUND)
-	updateList()
+local function ApplyDescendants(root)
+    local stack = {}
+    local children = GetChildren(root)
+    for i = #children, 1, -1 do stack[#stack + 1] = children[i] end
+    local deadline = os.clock() + 0.008
+    while #stack > 0 do
+        local object = stack[#stack]
+        stack[#stack] = nil
+        addObject(object, true)
+        if NodeLookup[object] then
+            local nested = GetChildren(object)
+            for i = #nested, 1, -1 do stack[#stack + 1] = nested[i] end
+        end
+        if os.clock() >= deadline then
+            task.wait()
+            deadline = os.clock() + 0.008
+        end
+    end
+end
+ApplyDescendants(workspace.Parent)
+ApplyDescendants(DexOutput)
+if NilStorageEnabled then ApplyDescendants(NilStorage) end
+if RunningScriptsStorageEnabled then ApplyDescendants(RunningScriptsStorage) end
+treeState.initializing = false
+scrollBar.VisibleSpace = math.ceil(listFrame.AbsoluteSize.Y / ENTRY_BOUND)
+rawUpdateList()
 end
 
 local actionButtons
@@ -4295,116 +4305,76 @@ Connect(Dex.Console.Search.MouseButton1Up, function(p1)
 	end
 end)
 
-Connect(Dex.Console.Save.MouseButton1Up, function(p1)
-    local str = ""
-    local ColorMap = {
-        {r = 255, g = 206, b = 11, prefix = "Warning"},
-        {r = 255, g = 116, b = 116, prefix = "Error"},
-        {r = 120, g = 169, b = 255, prefix = "Information"},
-        {r = 38, g = 255, b = 156, prefix = "Success"}
-    }
+Connect(Dex.Console.Save.MouseButton1Up, function()
+    writefile("DEXV5\\Console\\" .. GetFormattedDateTime(true) .. ".txt", exportConsole())
+end)
+Connect(GetPropertyChangedSignal(Dex.Console.SearchBar.TextBox, "Text"), refreshConsole)
 
-    for i, v in pairs(Dex.Console.Output:GetChildren()) do
-        if v:IsA("TextLabel") and v.Transparency ~= 1 then
-            if v.Text then
-                local Colorpt = '<font color=\"rgb%((%d+), (%d+), (%d+)%)">(.-)</font>'
-                for r, g, b, message in v.Text:gmatch(Colorpt) do
-                    local rNum, gNum, bNum = tonumber(r), tonumber(g), tonumber(b)
-                    for _, mapping in pairs(ColorMap) do
-                        if rNum == mapping.r and gNum == mapping.g and bNum == mapping.b then
-                            str = str .. mapping.prefix .. " --> " .. message .. "\n"
-                        end
-                    end
-                end
+do
+    local console = Dex.Console
+    local generation = 0
+    local function restartBlink(delaySeconds)
+        generation += 1
+        local current = generation
+        console.Blinker.Visible = console.Visible
+        if not console.Visible then return end
+        task.spawn(function()
+            task.wait(delaySeconds)
+            while current == generation and console.Parent and console.Visible do
+                console.Blinker.Visible = not console.Blinker.Visible
+                task.wait(0.5)
             end
+        end)
+    end
+    console:GetPropertyChangedSignal("Visible"):Connect(function() restartBlink(0.5) end)
+    console.TextBox:GetPropertyChangedSignal("Text"):Connect(function()
+        local offset = console.TextBox.Text == "" and 13 or 15 + console.TextBox.TextBounds.X
+        local position = UDim2.new(0, math.min(offset, 767), 0, 210)
+        console.Blinker.Position = position
+        console.FakeBlinker.Position = position
+        restartBlink(1)
+    end)
+    restartBlink(0.5)
+end
+
+do
+    local old_print, old_warn, old_error
+    local logging = false
+    local function joinArgs(...)
+        local parts = table.pack(...)
+        for i = 1, parts.n do parts[i] = tostring(parts[i]) end
+        return table.concat(parts, "\t", 1, parts.n)
+    end
+    old_print = hookfunction(print, function(...)
+        if logging or not checkcaller() then return old_print(...) end
+        logging = true
+        local ok = pcall(function(...)
+            AddToOutput("Information", string.format("[%s] %s", GetScriptName(), joinArgs(...)))
+        end, ...)
+        logging = false
+        if not ok then return old_print(...) end
+    end)
+    old_warn = hookfunction(warn, function(...)
+        if logging or not checkcaller() then return old_warn(...) end
+        logging = true
+        local ok = pcall(function(...)
+            AddToOutput("Warning", string.format("[%s] %s", GetScriptName(), joinArgs(...)))
+        end, ...)
+        logging = false
+        if not ok then return old_warn(...) end
+    end)
+    old_error = hookfunction(error, function(message, level)
+        if not logging and checkcaller() then
+            logging = true
+            pcall(function()
+                AddToOutput("Error", string.format("[%s] %s", GetScriptName(), tostring(message)))
+            end)
+            logging = false
         end
-    end
-    writefile("DEXV5\\Console\\" .. GetFormattedDateTime(true) .. ".txt", str)
-end)
-
-Connect(GetPropertyChangedSignal(Dex.Console.SearchBar.TextBox, "Text"), function()
-local A, B, Children, OutputCount = nil, nil, Dex.Console.Output:GetChildren(), 0
-for i,v in pairs(Children) do
-	if IsA(v, "TextLabel") then
-		v.TextTransparency = 1
-	end
-	if IsA(v, "ImageLabel") then
-		v.ImageTransparency = 1
-	end
-end
-for i = 1, #Children do
-	if IsA(Children[i], "ImageButton") then
-		A = Children[i]
-	elseif IsA(Children[i], "TextLabel") then
-		B = Children[i]
-	end
-	if 2 % i == 0 then
-		if B.Text:find(Dex.Console.Search.Text) then
-			B.Position = UDim2.new(0, 0, 0, OutputCount)
-			B.TextTransparency = 0
-		end
-		A.Position = UDim2.new(0, 25, 0, OutputCount)
-		A.ImageTransparency = 0
-	OutputCount += (B.TextBounds.Y + 5)
-	end
-end
-end)
-
-local function StartBlink()
-    BlinkerConnection = GetPropertyChangedSignal(Dex.Console.Blinker, "Visible"):Connect(function()
-        task.wait(0.5)
-        Dex.Console.Blinker.Visible = not Dex.Console.Blinker.Visible
-    end)
-	Dex.Console.Blinker.Visible = not Dex.Console.Blinker.Visible
-end
-
-StartBlink()
-
-GetPropertyChangedSignal(Dex.Console.TextBox, "Text"):Connect(function()
-    if BlinkerConnection then BlinkerConnection:Disconnect() end
-    Dex.Console.Blinker.Visible = true
-    local xOffset = Dex.Console.TextBox.Text == "" and 13 or 15 + Dex.Console.TextBox.TextBounds.X
-    Dex.Console.Blinker.Position = UDim2.new(0, math.min(xOffset, 767), 0, 210)
-    Dex.Console.FakeBlinker.Position = UDim2.new(0, math.min(xOffset, 767), 0, 210)
-	if DebounceTask then task.cancel(DebounceTask) end
-	DebounceTask = task.delay(1, function()
-        StartBlink()
-    end)
-end)
-
-local old_print = hookfunction(print, function(...)
-    if not checkcaller() then
-        return old_print(...)
-    end
-    local args = {...}
-    local message = ""
-    for i, arg in ipairs(args) do
-        message = message .. tostring(arg) .. (i < #args and "\t" or "")
-    end
-    local ScriptName = GetScriptName()
-    AddToOutput("Information", string.format("[%s] %s", ScriptName, message))
-end)
-
-local old_warn = hookfunction(warn, function(...)
-    if not checkcaller() then
-        return old_warn(...)
-    end
-    local args = {...}
-    local message = ""
-    for i, arg in ipairs(args) do
-        message = message .. tostring(arg) .. (i < #args and "\t" or "")
-    end
-    local ScriptName = GetScriptName()
-    AddToOutput("Warning", string.format("[%s] %s", ScriptName, message))
-end)
-
-local old_error = hookfunction(error, function(message, level)
-    if not checkcaller() then
+        if level == nil then return old_error(message) end
         return old_error(message, level)
-    end
-    local ScriptName = GetScriptName()
-    AddToOutput("Error", string.format("[%s] %s", ScriptName, tostring(message)))
-end)
+    end)
+end
 
 --local ScriptContext = game:GetService("ScriptContext")
 --ScriptContext.Error:Connect(function(message, stack, Script)
@@ -4431,7 +4401,7 @@ end
 Connect(explorerFilter.FocusLost, function(EnterPressed)
 	if not EnterPressed then task.wait() SearchLoading.Visible = false FilterInstance.Visible = false return end
 	Searched = true
-	if not explorerFilter.Text == "" then explorerFilter.ClearTextOnFocus = true end
+if explorerFilter.Text ~= "" then explorerFilter.ClearTextOnFocus = true end
 	if string.len(explorerFilter.Text) > 0 then
 		if FilterInstance.Visible then task.spawn(function() task.wait() FilterInstance.Visible = false end) end
 		coroutine.wrap(function()
@@ -4451,8 +4421,9 @@ Connect(explorerFilter.FocusLost, function(EnterPressed)
 		if #Selection:Get() == 1 then
 			if GetSetting_Bindable:Invoke("SkipToAfterSearch") then
 				local TargetIndex = findObjectIndex(Selection:Get()[1])
-				local ScrollIndex = math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2))
-				scrollBar:ScrollTo(ScrollIndex)
+if TargetIndex then
+    scrollBar:ScrollTo(math.max(1, TargetIndex - math.floor(scrollBar.VisibleSpace / 2)))
+end
 			end
 		end
 	end
