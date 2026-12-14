@@ -50,72 +50,43 @@ local ExplorerFrame = Gui:WaitForChild("ExplorerPanel")
 local print = GetPrint_Bindable:Invoke()
 -- < Globals > --
 getgenv().AssetsCached = false
--- RbxApi Stuff
-local maxChunkSize = 100 * 1000
-
-local function getCurrentApiJson()
-	local jsonStr
-	local success = pcall(function()
-		jsonStr = game:HttpGet("https://raw.githubusercontent.com/Cesare0328/DEXV5/refs/heads/main/API-DUMP.JSON", true)
-	end)
-	if success then
-		return jsonStr
-	else
-		print("[DEX] API DUMP loading failed!")
-	end
-end
-
-local function splitStringIntoChunks(jsonStr)
-	local t = {}
-	for i = 1, math_ceil(string_len(jsonStr)/maxChunkSize) do
-		table_insert(t, string_sub(jsonStr, (i - 1) * maxChunkSize + 1, i * maxChunkSize))
-	end
-	return t
-end
+getgenv().DexAssetCacheError = nil
 
 local function DexCacheAssets()
-local Count, Assets = 0, {"Loading.png", "Finished.png", "ClassImages.PNG", "icon_regions_copy.png", "icon_regions_paste.png", "icon_regions_delete.png", "star_filled.png", "star_stroke.png", "btn_expand.png", "btn_collapse.png", "tag.png", "locked.png", "anchored.png", "transparency.png", "material.png", "mesh.png", "texture.png", "error.png", "warning.png", "success.png", "question.png", "information.png", "mouselock_on.png", "mouselock_off.png", "search.png", "close.png", "settings.png", "save.png"}
-if not isfolder("DEXV5") then makefolder("DEXV5") end
-if not isfolder("DEXV5\\Assets") then makefolder("DEXV5\\Assets") end
-for i,v in pairs(Assets) do
-if not isfile("DEXV5\\Assets\\" .. v) then
-task.spawn(function()
-    writefile("DEXV5\\Assets\\" .. v, game:HttpGet("https://raw.githubusercontent.com/Cesare0328/DEXV5/main/Assets/" .. v, true))
-	Count += 1
-end)
-else
-	Count += 1
+    local assets = {"Loading.png", "Finished.png", "ClassImages.PNG", "icon_regions_copy.png", "icon_regions_paste.png", "icon_regions_delete.png", "star_filled.png", "star_stroke.png", "btn_expand.png", "btn_collapse.png", "tag.png", "locked.png", "anchored.png", "transparency.png", "material.png", "mesh.png", "texture.png", "error.png", "warning.png", "success.png", "question.png", "information.png", "mouselock_on.png", "mouselock_off.png", "search.png", "close.png", "settings.png", "save.png"}
+    local nextIndex, finished, errors = 1, 0, {}
+    local workers = math.min(6, #assets)
+    for _ = 1, workers do
+        task.spawn(function()
+            while true do
+                local index = nextIndex
+                nextIndex += 1
+                local name = assets[index]
+                if not name then break end
+                local ok, err = pcall(function()
+                    local path = "DEXV5\\Assets\\" .. name
+                    if not isfile(path) then
+                        local data = game:HttpGet("https://raw.githubusercontent.com/Cesare0328/DEXV5/main/Assets/" .. name, true)
+                        assert(type(data) == "string" and #data > 0, "Empty asset")
+                        writefile(path, data)
+                    end
+                end)
+                if not ok then errors[#errors + 1] = name .. ": " .. tostring(err) end
+            end
+            finished += 1
+        end)
+    end
+    while finished < workers do task.wait(0.05) end
+    if #errors > 0 then
+        getgenv().DexAssetCacheError = table.concat(errors, "\n")
+        warn(getgenv().DexAssetCacheError)
+        return
+    end
+    getgenv().AssetsCached = true
 end
-end
-while Count ~= #Assets do task.wait() end
-getgenv().AssetsCached = true
-end
-
-local apiChunks = splitStringIntoChunks(getCurrentApiJson())
 
 local function getRbxApi()
-	local function GetApiRemoteFunction(index)
-		if (apiChunks[index]) then 
-			return apiChunks[index], #apiChunks
-		else
-			return
-		end
-	end
-
-	local function getApiJson()
-		local apiTable = {}
-		local firstPage, pageCount = GetApiRemoteFunction(1)
-		table_insert(apiTable, firstPage)
-		for i = 2, pageCount do
-			local page = GetApiRemoteFunction(i)
-			table_insert(apiTable, page)
-		end
-		return table_concat(apiTable)
-	end
-
-	local json = getApiJson()
-	local apiDump = HttpService:JSONDecode(json)
-
+    local apiDump = Specials.getApiDump()
 	local Classes = {
 		boolean = {},
 		BrickColor = {},
@@ -129,7 +100,7 @@ local function getRbxApi()
 		end)
 	end
 
-	local function getProperties(classInstance, ClassName, RbxApi)
+local function getProperties(classInstance, ClassName, RbxApi, filter)
 		local Blacklist = {
 			Attributes = true, -- added custom tab for attributes
 			Tags = true -- added custom tab for tags
@@ -182,60 +153,61 @@ local function getRbxApi()
 				Class = "TriangleMeshPart"
 			}
 		}
-		local gottenprops = getpropertylist(classInstance)
-
-		for key, prop in ipairs(Properties) do
-		for i, name in pairs(gottenprops) do
-			if not prop then continue end
-        		if name == prop.Name then
-            		gottenprops[i] = nil
-        		end
-    		end
-		end
-		for _, Property in pairs(gottenprops) do
-			local Tags = {}
-			local Success, Value = pcall(gethiddenproperty, classInstance, Property)
-			local Value_Type = type(Value)
-			if not Success then
-				Value = ""
-			end
-			local PropertyData = RbxApi.Classes[classInstance.ClassName][Property]
-			if PropertyData and PropertyData.Tags then
-				Tags = PropertyData.Tags
-			end
-			table_insert(Properties, {
-        		ValueType = Value_Type,
-        		CurrentValue = Value,
-        		Name = Property,
-        		Binary = Binary[Property] and true,
-        		Tags = Tags,
-        		Class = ClassName
-    		})
-		end
-		for prop,_ in pairs(Blacklist) do
-			for index, data in pairs(Properties) do
-				if data.Name == prop then
-					table.remove(Properties, index)
-				end
-			end
-		end
-		sortAlphabetic(Properties, "Name")
-		return Properties
+local gottenprops = getpropertylist(classInstance)
+local result, seen = {}, {}
+local classProperties = RbxApi.Classes[classInstance.ClassName] or {}
+local function wanted(name)
+    return not filter or string_find(string_lower(name), filter, 1, true) ~= nil
+end
+for _, prop in ipairs(Properties) do
+    seen[prop.Name] = true
+    if classInstance:IsA(prop.Class) and wanted(prop.Name) then
+        result[#result + 1] = prop
+    end
+end
+for _, name in ipairs(gottenprops) do
+    if not seen[name] and not Blacklist[name] and wanted(name) then
+        seen[name] = true
+        local success, value = pcall(gethiddenproperty, classInstance, name)
+        local metadata = classProperties[name]
+        local valueType
+        if success then
+            valueType = typeof(value)
+        else
+            value = ""
+            valueType = metadata and metadata.ValueType and metadata.ValueType.Name or "string"
+        end
+        result[#result + 1] = {
+            ValueType = valueType,
+            CurrentValue = value,
+            Name = name,
+            Binary = Binary[name] == true,
+            Tags = metadata and metadata.Tags or {},
+            Class = ClassName
+        }
+    end
+end
+sortAlphabetic(result, "Name")
+return result
 	end
 
-	for _, Class in next, apiDump.Classes do
-		Classes[Class.Name] = {}
-		for _, Member in next, Class.Members do
-			if Member.MemberType == "Property" then
-				Classes[Class.Name][Member.Name] = Member
-			end
-		end
-		for _, Member in next, apiDump.Classes[1].Members do
-			if Member.MemberType == "Property" then
-				Classes[Class.Name][Member.Name] = Member
-			end
-		end
-	end
+local classIndex = {}
+for _, class in ipairs(apiDump.Classes) do classIndex[class.Name] = class end
+local function resolveClass(name)
+    if Classes[name] then return Classes[name] end
+    local class = classIndex[name]
+    if not class then return {} end
+    local properties = {}
+    if class.Superclass and class.Superclass ~= name then
+        for key, member in pairs(resolveClass(class.Superclass)) do properties[key] = member end
+    end
+    for _, member in ipairs(class.Members) do
+        if member.MemberType == "Property" then properties[member.Name] = member end
+    end
+    Classes[name] = properties
+    return properties
+end
+for _, class in ipairs(apiDump.Classes) do resolveClass(class.Name) end
 
 	return {
 		Classes = Classes,
@@ -854,6 +826,27 @@ function CreateCheckbox(value, readOnly, onClick)
 end
 
 local Controls = {}
+local rowConnections = {}
+local function trackRowConnection(connection)
+    rowConnections[#rowConnections + 1] = connection
+    return connection
+end
+
+local function watchProperty(object, propertyData, update)
+    local name = propertyData.Readable or propertyData.Name
+    local ok, signal = pcall(game.GetPropertyChangedSignal, object, name)
+    if ok then
+        return trackRowConnection(signal:Connect(update))
+    end
+    -- Some hidden or synthetic properties have no dedicated signal.
+    return trackRowConnection(object.Changed:Connect(function(changed)
+        if changed == name then update() end
+    end))
+end
+
+local function watchAttribute(object, name, update)
+    return trackRowConnection(object:GetAttributeChangedSignal(name):Connect(update))
+end
 
 function Controls.default(object, propertyData, readOnly)
 	local propertyName = propertyData.Name
@@ -890,28 +883,18 @@ function Controls.default(object, propertyData, readOnly)
 
 	update()
 
-	changedCon = object.Changed:Connect(update)
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		if focusLostCon then
-			focusLostCon:Disconnect()
-		end
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		changedCon = nil
-		eventCon = nil
-	end)
+watchProperty(object, propertyData, update)
 
 	return box
 end
 
 function Controls.boolean(object, propertyData, readOnly)
 	local propertyName = propertyData.Name
-	local checked = propertyData.CurrentValue
+local checked = propertyData.CurrentValue == true
 
-	local checkbox, setValue = CreateCheckbox(checked, readOnly, function(value)
-		Set(object, propertyName, not checked)
-	end)
+local checkbox, setValue = CreateCheckbox(checked, readOnly, function(value)
+    Set(object, propertyName, not value)
+end)
 
 	local changedCon, eventCon
 
@@ -922,21 +905,13 @@ function Controls.boolean(object, propertyData, readOnly)
 		else
 			success, checked = pcall(gethiddenproperty, object, propertyData.Readable or propertyName)
 		end
-		setValue(checked)
+if success then setValue(checked == true) end
 	end
 
 	checkbox.Position = UDim2_new(0, Styles.Margin, 0, Styles.Margin)
 
-	changedCon = object.Changed:Connect(update)
-
-	update()
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		changedCon = nil
-		eventCon = nil
-	end)
+watchProperty(object, propertyData, update)
+update()
 
 	return checkbox
 end
@@ -957,7 +932,7 @@ function Controls.BrickColor(object, propertyData, readOnly)
 		else
 			success, value = pcall(gethiddenproperty, object, propertyData.Readable or propertyName)
 		end
-		if success then 
+if success and typeof(value) == "BrickColor" then
 			brickColorBox.BackgroundColor3 = value.Color
 			label.Text = tostring(value)
 		end
@@ -965,14 +940,7 @@ function Controls.BrickColor(object, propertyData, readOnly)
 
 	update()
 
-	changedCon = object.Changed:Connect(update)
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		changedCon = nil
-		eventCon = nil
-	end)
+watchProperty(object, propertyData, update)
 
 	return frame
 end
@@ -991,29 +959,20 @@ function Controls.Color3(object, propertyData, readOnly)
 		else
 			success, value = pcall(gethiddenproperty, object, propertyData.Readable or propertyName)
 		end
-		if success then 
+if success and typeof(value) == "Color3" then
 			colorBox.BackgroundColor3 = value
 			textBox.Text = ToString(value, "Color3")
 		end
 	end
 
-	focusLostCon = textBox.FocusLost:Connect(function(enterPressed)
-		Set(object, propertyName, ToValue(textBox.Text, "Color3"))
-		update()
-	end)
-
-	changedCon = object.Changed:Connect(update)
-
-	update()
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		focusLostCon:Disconnect()
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		focusLostCon = nil
-		changedCon = nil
-		eventCon = nil
-	end)
+if not readOnly then
+    focusLostCon = textBox.FocusLost:Connect(function()
+        Set(object, propertyName, ToValue(textBox.Text, "Color3"))
+        update()
+    end)
+end
+watchProperty(object, propertyData, update)
+update()
 
 	return frame
 end
@@ -1030,7 +989,7 @@ function Controls.Instance(object, propertyData, readOnly)
 	local boxCon, cancelCon, propCon, eventCon
 
 	local function update()
-		if AwaitingObjectObj == object then
+if AwaitingObjectObj == object and AwaitingObjectProp == propertyName then
 			if AwaitingObjectValue == true then
 				box.Text = "Select an Instance"
 				return
@@ -1058,43 +1017,23 @@ function Controls.Instance(object, propertyData, readOnly)
 			Cancel.Visible = true
 			AwaitingObjectValue = true
 			AwaitingObjectObj = object
-			AwaitingObjectProp = propertyData
+AwaitingObjectProp = propertyName
 			box.Text = "Select an Instance"
 		end)
 		cancelCon = Cancel.Activated:Connect(function()
-			sethiddenproperty(object, propertyName, nil)
-			Cancel.Visible = false
+if AwaitingObjectObj == object and AwaitingObjectProp == propertyName then
+    AwaitingObjectValue = false
+    AwaitingObjectObj, AwaitingObjectProp = nil, nil
+end
+Set(object, propertyName, nil)
+Cancel.Visible = false
+update()
 		end)
 	end
 
 	update()
 
-	local Success, Signal = pcall(game.GetPropertyChangedSignal, object, propertyName)
-
-	if Success then
-		propCon = Signal:Connect(update)
-	else
-		propCon = object.Changed:Connect(function(property)
-			if (property == propertyName) then
-				update()
-			end
-		end)
-	end
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		if boxCon then
-			boxCon:Disconnect()
-			boxCon = nil
-		end
-		if cancelCon then
-			cancelCon:Disconnect()
-			cancelCon = nil
-		end
-		propCon:Disconnect()
-		eventCon:Disconnect()
-		propCon = nil
-		eventCon = nil
-	end)
+watchProperty(object, propertyData, update)
 
 	return box
 end
@@ -1127,18 +1066,7 @@ function AttributeControls.default(object, name, value, valueType, readOnly)
 
 	update()
 
-	changedCon = object.Changed:Connect(update)
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		if focusLostCon then
-			focusLostCon:Disconnect()
-			focusLostCon = nil
-		end
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		changedCon = nil
-		eventCon = nil
-	end)
+watchAttribute(object, name, update)
 
 	return box
 end
@@ -1146,29 +1074,21 @@ end
 function AttributeControls.boolean(object, name, value, valueType, readOnly)
 	local checked = object:GetAttribute(name)
 
-	local checkbox, setValue = CreateCheckbox(checked, readOnly, function(value)
-		object:SetAttribute(name, not checked)
-	end)
+local checkbox, setValue = CreateCheckbox(checked, readOnly, function(value)
+    object:SetAttribute(name, not value)
+end)
 
 	local changedCon, eventCon
 
 	local function update()
-		local success, checked = pcall(GetAttribute, object, name)
-		setValue(checked)
+local success, value = pcall(GetAttribute, object, name)
+if success then setValue(value == true) end
 	end
 
 	checkbox.Position = UDim2_new(0, Styles.Margin, 0, Styles.Margin)
 
-	changedCon = object.Changed:Connect(update)
-
-	update()
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		changedCon = nil
-		eventCon = nil
-	end)
+watchAttribute(object, name, update)
+update()
 
 	return checkbox
 end
@@ -1182,7 +1102,7 @@ function AttributeControls.BrickColor(object, name, value, valueType, readOnly)
 
 	local function update()
 		local success, value = pcall(GetAttribute, object, name)
-		if success then 
+if success and typeof(value) == "BrickColor" then
 			brickColorBox.BackgroundColor3 = value.Color
 			label.Text = tostring(value)
 		end
@@ -1190,14 +1110,7 @@ function AttributeControls.BrickColor(object, name, value, valueType, readOnly)
 
 	update()
 
-	changedCon = object.Changed:Connect(update)
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		changedCon = nil
-		eventCon = nil
-	end)
+watchAttribute(object, name, update)
 
 	return frame
 end
@@ -1209,29 +1122,20 @@ function AttributeControls.Color3(object, name, value, valueType, readOnly)
 
 	local function update()
 		local success, value = pcall(GetAttribute, object, name)
-		if success then 
+if success and typeof(value) == "Color3" then
 			colorBox.BackgroundColor3 = value
 			textBox.Text = ToString(value, "Color3")
 		end
 	end
 
-	focusLostCon = textBox.FocusLost:Connect(function(enterPressed)
-		object:SetAttribute(name, ToValue(textBox.Text, "Color3"))
-		update()
-	end)
-
-	changedCon = object.Changed:Connect(update)
-
-	update()
-
-	eventCon = SelectionChanged_Bindable.Event:Connect(function()
-		focusLostCon:Disconnect()
-		changedCon:Disconnect()
-		eventCon:Disconnect()
-		focusLostCon = nil
-		changedCon = nil
-		eventCon = nil
-	end)
+if not readOnly then
+    focusLostCon = textBox.FocusLost:Connect(function()
+        object:SetAttribute(name, ToValue(textBox.Text, "Color3"))
+        update()
+    end)
+end
+watchAttribute(object, name, update)
+update()
 
 	return frame
 end
@@ -1250,14 +1154,13 @@ end
 
 local function GetControl(object, propertyData, readOnly)
 	local propertyType = propertyData.ValueType
-	local RbxApiPropertyData = RbxApi.Classes[object.ClassName][propertyData.Name]
+local RbxApiPropertyData = (RbxApi.Classes[object.ClassName] or {})[propertyData.Name]
 	local control
 
 	if Controls[propertyType] then
 		control = Controls[propertyType](object, propertyData, readOnly)
 	elseif RbxApiPropertyData then
-		local ControlType = Controls[RbxApiPropertyData.ValueType.Name] or Controls.default
-		control = Controls.default(object, propertyData, readOnly)
+control = Controls.default(object, propertyData, readOnly)
 	else
 		control = Controls.default(object, propertyData, readOnly)
 	end
@@ -1383,7 +1286,7 @@ local function CreateAttributeRow(object, name, value, isAlternateRow)
 	attributeValueFrame.Position = UDim2_new(.5, 0, 0, 0)
 	attributeValueFrame.Parent = rowFrame
 
-	local control = GetAttributeControl(object, name, value, type(value), false)
+local control = GetAttributeControl(object, name, value, typeof(value), false)
 	control.Parent = attributeValueFrame
 
 	attributeLabel.MouseEnter:Connect(function()
@@ -1515,8 +1418,16 @@ local function CreateRow(object, propertyData, isAlternateRow)
 end
 
 local function ClearPropertiesList()
-	ContentFrame:ClearAllChildren()
+    for _, connection in ipairs(rowConnections) do connection:Disconnect() end
+    table.clear(rowConnections)
+    AwaitingObjectValue = false
+    AwaitingObjectObj, AwaitingObjectProp = nil, nil
+    ContentFrame:ClearAllChildren()
 end
+PropertiesFrame.Destroying:Connect(function()
+    for _, connection in ipairs(rowConnections) do connection:Disconnect() end
+    table.clear(rowConnections)
+end)
 
 local selection = Gui:FindFirstChild("Selection", 1)
 local numRows
@@ -1588,9 +1499,10 @@ end
 
 local function showSelectionData(obj)
     ClearPropertiesList()
-    local propHolder, foundProps = {}, {}
-    local attributes, tags = {}, {}
-    numRows = 0
+local propHolder, foundProps, seenProperties = {}, {}, {}
+local attributes, tags = {}, {}
+local filter = searchingProperties() and string_lower(propertiesSearch.Text) or nil
+numRows = 0
     
     for _, nextObj in next, (obj or {}) do
         if not (nextObj and typeof(nextObj) == "Instance" and nextObj.Parent ~= nil) then
@@ -1612,28 +1524,25 @@ local function showSelectionData(obj)
                     Value = value
                 })
             end
-            for _, v in ipairs(RbxApi.GetProperties(nextObj, nextObj.className, RbxApi)) do
-                if nextObj:IsA(v.Class) and not checkForDupe(v,propHolder) then
-                    if string_find(string_lower(v.Name),string_lower(propertiesSearch.Text)) or not searchingProperties() then
-                        table_insert(propHolder,{
-                            propertyData = v, 
-                            object = nextObj
-                        })
-                    end
-                end
-            end
+for _, v in ipairs(RbxApi.GetProperties(nextObj, nextObj.className, RbxApi, filter)) do
+    local key = string_lower(v.Name) .. "\0" .. tostring(v.ValueType)
+    if nextObj:IsA(v.Class) and not seenProperties[key] then
+        seenProperties[key] = true
+        propHolder[#propHolder + 1] = {propertyData = v, object = nextObj}
+    end
+end
         end
     end
     
     sortProps(propHolder)
     displayProperties(propHolder)
     
-    if getTableLength(attributes) > 0 then
+if next(attributes) ~= nil then
         displayTextRow("<b> ----- Attributes ----- </b>")
         displayAttributes(attributes)
     end
     
-    if getTableLength(tags) > 0 then
+if #tags > 0 then
         displayTextRow("<b> ----- Tags ----- </b>")
         displayTags(tags)
     end
@@ -2302,8 +2211,13 @@ SetAwaiting_Bindable.Event:Connect(function(obj)
 	end
 end)
 
+local pendingPropertySearch
 propertiesSearch:GetPropertyChangedSignal("Text"):Connect(function()
-	showSelectionData(GetSelection())
+    if pendingPropertySearch then task.cancel(pendingPropertySearch) end
+    pendingPropertySearch = task.delay(0.12, function()
+        pendingPropertySearch = nil
+        if PropertiesFrame.Parent then showSelectionData(GetSelection()) end
+    end)
 end)
 
 function GetApi_Bindable.OnInvoke()
