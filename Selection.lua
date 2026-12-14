@@ -37,7 +37,6 @@ local TweenSize, TweenPosition = (function()
 	return A.TweenSize, A.TweenPosition
 end)()
 -- < Globals > --
-getgenv().AssetsCached = false
 getgenv().InitLoaded = false
 -- < Upvalues > --
 local Heartbeat = RunService.Heartbeat
@@ -113,8 +112,12 @@ local RefCache = {}
 local wait = task.wait
 -- < Source > --
 local function BeforeLoad()
-	local A, B = pcall(readfile, "dexv5_settings.json")
-	local C = A and JSONDecode(HttpService, B) or {}
+local A, B = pcall(readfile, "dexv5_settings.json")
+local C = {}
+if A then
+    local decodedOK, decoded = pcall(JSONDecode, HttpService, B)
+    if decodedOK and type(decoded) == "table" then C = decoded end
+end
     local D = "UUID : " .. string.gsub('xxxx-xxxx-xxxx-xxxx', '[x]', function() return string.format('%X', math.random(0, 15)) end) .. "\nVERSION : " .. settings()["Diagnostics"].RobloxVersion
 	local IUID, AUID = WaitForChild(IntroFrame, "UUID", 10), WaitForChild(AboutPanel, "UUID", 10)
     IUID.TextWrapped = false
@@ -278,6 +281,7 @@ local function createSettingTitle(p1)
 	A.Parent = SettingList
 end
 
+local refreshSelectionBoxes
 local function createSetting(p1, p2, p3, p5)
 	local A = Clone(SettingTemplate)
 	local pos = #SettingList:GetChildren() * 60
@@ -293,7 +297,8 @@ local function createSetting(p1, p2, p3, p5)
 	end	
 	Connect(B.Activated, function()
 		C(not Settings[p2])
-		SetSetting_Bindable:Invoke(p2, not Settings[p2])
+SetSetting_Bindable:Invoke(p2, not Settings[p2])
+if p2 == "SelBox" and refreshSelectionBoxes then refreshSelectionBoxes() end
 		task.wait(1 / 12)
 		pcall(SaveSettings)
 	end)
@@ -331,28 +336,29 @@ Connect(UserInputService.InputBegan, function(Input, GameProcessed)
     end
 end)
 
-Connect(SelectionChanged_Bindable.Event, function()
-	local A = getSelection()
-	local function CleanSelectionBoxes()
-		for _, C in ipairs(SelectionBoxes) do
-			Destroy(C)
-		end
-	end
-	local function CreateSelectionBoxes()
-		for D, E in next, A do
-			if typeof(E) == "Instance" then
-				local F = Clone(SelectionBox)
-				F.Adornee = E
-				F.Parent = CoreGui
-				table_insert(SelectionBoxes, F)
-			end
-		end
-	end
-	if Settings.SelBox then
-		CleanSelectionBoxes()
-		CreateSelectionBoxes()
-	end
-end)
+refreshSelectionBoxes = function()
+    local wanted = {}
+    if Settings.SelBox then
+        for _, object in ipairs(getSelection()) do
+            if typeof(object) == "Instance" then wanted[object] = true end
+        end
+    end
+    for object, box in pairs(SelectionBoxes) do
+        if not wanted[object] or box.Parent == nil then
+            box:Destroy()
+            SelectionBoxes[object] = nil
+        end
+    end
+    for object in pairs(wanted) do
+        if not SelectionBoxes[object] then
+            local box = Clone(SelectionBox)
+            box.Adornee = object
+            box.Parent = CoreGui
+            SelectionBoxes[object] = box
+        end
+    end
+end
+Connect(SelectionChanged_Bindable.Event, refreshSelectionBoxes)
 
 function GetSetting_Bindable.OnInvoke(p1)
 	local A = Settings[p1]
@@ -393,18 +399,16 @@ local function EscapeXml(value)
 end
 local function GetRef(instance)
     if instance == nil then
-        RefCounter = RefCounter + 1
-        local nilKey = "nil_" .. RefCounter
-        if not RefCache[nilKey] then
-            RefCache[nilKey] = "RBX" .. RefCounter
-        end
-        return RefCache[nilKey]
+        RefCounter += 1
+        return "RBX" .. RefCounter
     end
-    if not RefCache[instance] then
-        RefCounter = RefCounter + 1
-        RefCache[instance] = "RBX" .. RefCounter
+    local ref = RefCache[instance]
+    if not ref then
+        RefCounter += 1
+        ref = "RBX" .. RefCounter
+        RefCache[instance] = ref
     end
-    return RefCache[instance]
+    return ref
 end
 local PropertySerializers = {
     string = function(name, value)
@@ -744,8 +748,12 @@ local function PromptStreamingEnabledCaution(TitleLabel)
     return response
 end
 
+local nextSaveYield = 0
 local function SerializeInstance(instance, output, saveScripts, avoidPlayerCharacters, saveNilInstances, processed, total, statusCallback)
-    if SaveMapSettings.ProgressiveSave and not instance == workspace.CurrentCamera then task.wait(0.05) end
+    if SaveMapSettings.ProgressiveSave and instance ~= workspace.CurrentCamera and os.clock() >= nextSaveYield then
+        task.wait()
+        nextSaveYield = os.clock() + 0.008
+    end
     if instance.ClassName:find("Wrap") then return processed end
     if instance:IsA("Bone") and (not instance.Parent or not instance.Parent:IsA("BasePart") or instance.Parent:IsA("Bone")) then return processed end
     if Blacklist[instance.ClassName] or Blacklist[instance.Name] then
@@ -1008,14 +1016,16 @@ local function SerializeInstance(instance, output, saveScripts, avoidPlayerChara
                 AcquisitionMethod = gethiddenproperty(instance, "AcquisitionMethod")
             }
         end
-		if #getproperties(instance) > 0 then
-			for _,v in pairs(getproperties(instance)) do
-				local success, val = pcall(function() return instance[v] end)
-				if success and val ~= nil and v ~= "Parent" and v ~= "brickcolor" and v ~= "className" and v ~= "archivable" and v ~= "formFactor" and v ~= "Name" and PropertySerializers[typeof(val)] then
-					properties[v] = instance[v]
-				end
-			end
-		end
+local names = getproperties(instance)
+for _, name in ipairs(names) do
+    if name ~= "Parent" and name ~= "brickcolor" and name ~= "className"
+        and name ~= "archivable" and name ~= "formFactor" and name ~= "Name" then
+        local success, value = pcall(function() return instance[name] end)
+        if success and value ~= nil and PropertySerializers[typeof(value)] then
+            properties[name] = value
+        end
+    end
+end
         for propName, propValue in pairs(properties) do
             local propType = typeof(propValue)
             local serializer = PropertySerializers[propType]
@@ -1618,9 +1628,22 @@ local function XMLtoBinary(InputXMLFile, OutputRBXLFile)
 	writefile(OutputRBXLFile, buffer.tostring(ResultBuffer) .. "</roblox>")
 end
 
+local saveInProgress = false
+local activeSaveGui, activeLoadingTween, saveStreamingConnection
+local function stopLoading()
+    if activeLoadingTween then
+        activeLoadingTween:Cancel()
+        activeLoadingTween:Destroy()
+        activeLoadingTween = nil
+    end
+end
 local function saveinstance(saveScripts, avoidPlayerCharacters, saveNilInstances)
+    table.clear(RefCache)
+    table.clear(BlacklistModels)
+    RefCounter = 0
+    nextSaveYield = os.clock() + 0.008
     local ScreenGui = Instance.new("ScreenGui")
-    local Started = true
+    activeSaveGui = ScreenGui
     ScreenGui.Parent = CoreGui
 
     local TitleLabel = Instance.new("TextLabel")
@@ -1646,28 +1669,24 @@ local function saveinstance(saveScripts, avoidPlayerCharacters, saveNilInstances
     Loading.ImageColor3 = Color3.fromRGB(255, 255, 255)
     Loading.Image = getcustomasset("DEXV5\\Assets\\Loading.png")
 
-    local function ManageLoadingIcon(Icon)
-        local RotSpeed = 0.4
-        local TweenInformation = TweenInfo.new(RotSpeed, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
-        while Started do
-            task.wait()
-            local Tween = TweenService:Create(Icon, TweenInformation, {Rotation = 360})
-            Tween:Play()
-            Tween.Completed:Wait()
-            Icon.Rotation = 0
-        end
-    end
-
-    task.spawn(function()
-        ManageLoadingIcon(Loading)
-    end)
+activeLoadingTween = TweenService:Create(Loading,
+    TweenInfo.new(0.4, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1),
+    {Rotation = 360})
+activeLoadingTween:Play()
 
     if workspace.StreamingEnabled then
         TitleLabel.Text = "StreamingEnabled Detected"
         task.wait(0.575)
         local val = PromptStreamingEnabledCaution(TitleLabel)
-        if not val then TitleLabel.Text = "Cancelled." task.wait(0.5) Started = false Loading:Destroy() TitleLabel:Destroy() return end
-        game.DescendantAdded:Connect(function(v)
+if not val then
+    TitleLabel.Text = "Cancelled."
+    task.wait(0.5)
+    stopLoading()
+    ScreenGui:Destroy()
+    activeSaveGui = nil
+    return
+end
+saveStreamingConnection = game.DescendantAdded:Connect(function(v)
             if v:IsA("Model") then
                 v.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
             end
@@ -1685,14 +1704,17 @@ local function saveinstance(saveScripts, avoidPlayerCharacters, saveNilInstances
     end
 
     local processedInstances = 0
-    local function statusCallback(processed, total, message)
-        if total and total > 0 then
-            local percentage = (processed / total) * 100
-            TitleLabel.Text = string.format("[%.2f%%] %s", percentage, message)
-        else
-            TitleLabel.Text = string.format("[N/A] %s", message)
-        end
+local lastStatusTime = -math.huge
+local function statusCallback(processed, total, message, force)
+    local now = os.clock()
+    if not force and now - lastStatusTime < 0.1 then return end
+    lastStatusTime = now
+    if total and total > 0 then
+        TitleLabel.Text = string.format("[%.2f%%] %s", math.min(processed / total, 1) * 100, message)
+    else
+        TitleLabel.Text = string.format("[N/A] %s", message)
     end
+end
 
     statusCallback(0, totalInstances, "Starting serialization...")
 
@@ -1749,7 +1771,7 @@ local function saveinstance(saveScripts, avoidPlayerCharacters, saveNilInstances
     end
 
     table.insert(output, XmlFooter)
-    statusCallback(processedInstances, totalInstances, "Serialization complete, writing file...")
+statusCallback(processedInstances, totalInstances, "Serialization complete, writing file...", true)
 
     local xml = table.concat(output, "\n")
 	local placeName = "NIL "
@@ -1762,12 +1784,13 @@ local function saveinstance(saveScripts, avoidPlayerCharacters, saveNilInstances
         local savepath = "DEXV5\\SaveInstances\\" .. fileName
         local success, errorMsg = pcall(XMLtoBinary, xml, savepath)
         if success then
-            statusCallback(totalInstances, totalInstances, string.format("Saved instance as %s", fileName))
+statusCallback(totalInstances, totalInstances, string.format("Saved instance as %s", fileName), true)
         else
             warn(errorMsg)
-            statusCallback(totalInstances, totalInstances, string.format("Failed to save %s: %s", fileName, errorMsg))
+statusCallback(totalInstances, totalInstances, string.format("Failed to save %s: %s", fileName, errorMsg), true)
         end
-        Started = false
+stopLoading()
+Loading.Rotation = 0
         Loading.Image = getcustomasset("DEXV5\\Assets\\Finished.png")
         task.delay(2, function()
             ScreenGui:Destroy()
@@ -1777,12 +1800,13 @@ local function saveinstance(saveScripts, avoidPlayerCharacters, saveNilInstances
         local savepath = "DEXV5\\SaveInstances\\" .. fileName
         local success, errorMsg = pcall(Writefile, savepath, xml)
         if success then
-            statusCallback(totalInstances, totalInstances, string.format("Saved instance as %s", fileName))
+statusCallback(totalInstances, totalInstances, string.format("Saved instance as %s", fileName), true)
         else
             warn(errorMsg)
-            statusCallback(totalInstances, totalInstances, string.format("Failed to save %s: %s", fileName, errorMsg))
+statusCallback(totalInstances, totalInstances, string.format("Failed to save %s: %s", fileName, errorMsg), true)
         end
-        Started = false
+stopLoading()
+Loading.Rotation = 0
         Loading.Image = getcustomasset("DEXV5\\Assets\\Finished.png")
         task.delay(2, function()
             ScreenGui:Destroy()
@@ -1797,7 +1821,24 @@ createMapSetting(SaveMapSettingFrame.AvoidPlayerCharacters, "AvoidPlayerCharacte
 createMapSetting(SaveMapSettingFrame.CloseRobloxAfterSave, "CloseRobloxAfterSave", SaveMapSettings.CloseRobloxAfterSave)
 
 Connect(SaveMapButton.Activated, function()
-	saveinstance(SaveMapSettings.SaveScripts, SaveMapSettings.AvoidPlayerCharacters, SaveMapSettings.SaveNilInstances)
+    if saveInProgress then return end
+    saveInProgress = true
+    local ok, err = xpcall(function()
+        saveinstance(SaveMapSettings.SaveScripts, SaveMapSettings.AvoidPlayerCharacters, SaveMapSettings.SaveNilInstances)
+    end, function(message) return tostring(message) end)
+    if saveStreamingConnection then
+        saveStreamingConnection:Disconnect()
+        saveStreamingConnection = nil
+    end
+    stopLoading()
+    if not ok then
+        if activeSaveGui then activeSaveGui:Destroy() end
+        warn("DEX save failed: " .. tostring(err))
+    end
+    activeSaveGui = nil
+    table.clear(RefCache)
+    table.clear(BlacklistModels)
+    saveInProgress = false
 end)
 
 task.wait(0)
